@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { workspaceAlias, type MachineConnection, type WorkspaceActive } from '@lengmoxxl/sdk';
+import { workspaceAlias, type FileClick, type MachineConnection, type WorkspaceActive } from '@lengmoxxl/sdk';
 import type { MainContext } from '@lengmoxxl/sdk/channel';
 import type { Machine, TerminalView } from './shared';
 
@@ -124,6 +124,41 @@ export async function activate(context: MainContext) {
     const node = connections.get(key(tabOf(workspaceId).machine));
     if (!node) throw new Error('Machine is not connected');
     return `ws://localhost:${node.port}`;
+  }));
+  handlers.push(context.ui.handle('click', async ({ workspaceId, uri }: { workspaceId: string; uri: string }) => {
+    const url = URL.parse(uri);
+    if (url?.protocol !== 'file:') return;
+    let path: string;
+    try { path = decodeURIComponent(url.pathname); }
+    catch { return; }
+    if (path.includes('\0')) return;
+    const { machine } = tabOf(workspaceId);
+    const node = await connection(machine);
+    const position = /:(\d+)(?::(\d+))?$/.exec(url.pathname);
+    const line = Number(position?.[1]);
+    const column = position?.[2] === undefined ? undefined : Number(position[2]);
+    const hasPosition = position && Number.isSafeInteger(line) && line > 0 &&
+      (column === undefined || (Number.isSafeInteger(column) && column > 0));
+    let literalError: unknown;
+    // Prefer an existing literal name, but probing a path with a suffix can fail if it exceeds the filesystem limit.
+    let stat = await node.fs.stat(path).catch((error: unknown) => {
+      if (!hasPosition) throw error;
+      literalError = error;
+      return null;
+    });
+    let coordinates: Pick<FileClick, 'line' | 'column'> = {};
+    if (!stat && hasPosition) {
+      path = path.slice(0, -position[0].length);
+      stat = await node.fs.stat(path);
+      coordinates = { line, column };
+    }
+    if (!stat) {
+      if (literalError !== undefined) throw literalError;
+      return;
+    }
+    await context.global.publish('onclick', {
+      type: stat.isDirectory ? 'directory' : 'file', machine, path, ...coordinates,
+    } satisfies FileClick);
   }));
   handlers.push(context.ui.handle('rename', ({ workspaceId, sessionId, title }: { workspaceId: string; sessionId: string; title: string }) => {
     const shell = tabOf(workspaceId).shells.find((item) => item.session === sessionId);

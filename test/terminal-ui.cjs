@@ -2,7 +2,7 @@
 // opening a workspace or a view has one implementation.
 
 /** The plugins these cases drive. */
-const lists = { workspaces: ['terminal-agent'], tabs: ['files', 'terminal'] };
+const lists = { workspaces: [{ id: 'terminal-agent', config: { gpuAcceleration: false } }], tabs: ['files', 'terminal'] };
 
 // The menu that makes a workspace is the space under the rows: the rows have to end above the list's bottom edge, so the
 // click lands on the list rather than on a row.

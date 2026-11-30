@@ -7,6 +7,7 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import type { Theme, WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
 import { bindKeys, pressIn } from '@lengmoxxl/sdk/keys';
+import { registerFileLinks } from './file-links';
 import type { Settings, TerminalView } from './shared';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
@@ -60,10 +61,10 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
       term.options.cursorBlink = false;
       return true;
     });
-    // A program can mark text as a link (OSC 8). This terminal shows none, so the sequence is taken and dropped, which
-    // keeps xterm from drawing a link of its own over the text.
-    term.parser.registerOscHandler(8, () => true);
     term.open(element.current!);
+    registerFileLinks(term, (uri) => {
+      void context.ui.request('click', { workspaceId, uri }).catch((error: Error) => setError(error.message));
+    });
     // The rows are drawn on a canvas: the DOM renderer rebuilds the elements of every row a frame changes.
     try {
       const webglAddon = new WebglAddon();

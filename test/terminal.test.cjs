@@ -1,7 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { mkdirSync, readFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { openMachine } = require('@lengmoxxl/sdk');
 const { Terminal } = require('@xterm/headless');
 const { until, wangcaiApp, withHome, withWindow } = require('@lengmoxxl/wangcai-testkit');
@@ -219,34 +220,89 @@ test('what a program in the terminal copies reaches the system clipboard', { tim
   await typeUntil(page, shown, `printf '${sequence}'`, async () => (await page.evaluate(() => navigator.clipboard.readText())) === text);
 }));
 
-test('a link a program marks is drawn as text, and opens nothing', { timeout: 180000 }, (test) => withHome('wangcai-terminal-osc8', lists, async ({ home, open }) => {
-  const { desktop, page } = await open();
-  // The window hands an address to the system browser: the test takes that call instead.
-  await desktop.evaluate(({ shell }) => { shell.openExternal = async (url) => { globalThis.opened = url; }; });
-  const text = 'OSC8_TEXT';
-  // OSC 8 marks the text between two of its sequences as a link to the address it carries.
-  const sequence = `\\033]8;;https://example.com/osc8\\033\\\\${text}\\033]8;;\\033\\\\`;
+test('clicking an OSC 8 file or directory link publishes onclick', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-osc8', lists, async ({ home, page }) => {
+  const file = join(home, `a; ${'x'.repeat(249)}.ts`);
+  const literalFile = join(home, '示例 literal:42');
+  const directory = join(home, 'folder');
+  writeFileSync(file, '');
+  writeFileSync(literalFile, '');
+  mkdirSync(directory);
+  const fileLink = `\\033]8;;${pathToFileURL(file)}:12:3\\033\\\\FILE`;
+  const webLink = '\\033]8;;https://example.com/\\007WEB\\033]8;;\\007';
+  const literalLink = `\\033]8;;${pathToFileURL(literalFile)}\\007LITERAL\\033]8;;\\007`;
+  const directoryLink = `\\033]8;;${pathToFileURL(directory)}\\007D\\033]8;;\\007`;
   await createWorkspace(page);
   await openView(page, '终端');
   await page.locator(shown).waitFor();
+  const { machine } = await page.evaluate(async () => {
+    const { active } = await window.wangcai.call('request', 'terminal-agent', 'config');
+    return window.wangcai.call('request', 'terminal', 'describe', active);
+  });
+  await page.evaluate(() => {
+    window.clicks = [];
+    window.wangcai.subscribe('onclick', (file) => window.clicks.push(file));
+  });
   const view = await watch(test, home, newestSession(home));
-  // The printed line is on screen once `clear` has wiped the command the shell echoed for it.
-  await typeUntil(page, shown, `clear; printf '${sequence}\\n'`, () => view.text().includes(text) && !view.text().includes('printf'));
+  await typeUntil(page, shown, "clear; printf 'PLAIN\\n'", () => view.text().includes('PLAIN') && !view.text().includes('printf'));
   const screen = await page.locator(`${panel} .xterm-screen`).boundingBox();
-  // The middle of the first cell, from the size the pane drew its cells at.
   const { cols, rows } = view.size();
-  const [x, y] = [screen.x + screen.width / cols / 2, screen.y + screen.height / rows / 2];
-  // Command is the key links opened with: not even that makes a link of this text.
-  await page.keyboard.down('Meta');
-  await page.mouse.move(x, y);
-  // The pointer is put on a link a frame after the move, not within the move itself.
-  await page.waitForTimeout(300);
-  assert.equal(await page.locator('.xterm-cursor-pointer').count(), 0, 'the marked text is not a link');
-  await page.mouse.click(x, y);
-  await page.keyboard.up('Meta');
-  // Nothing was opened, so there is no event to wait for: the click is given the time to have opened something.
-  await page.waitForTimeout(500);
-  assert.equal(await desktop.evaluate(() => globalThis.opened), undefined, 'and clicking it opens nothing');
+  const x = (col) => screen.x + (col + 0.5) * screen.width / cols;
+  const y = screen.y + screen.height / rows / 2;
+  const pointer = page.locator(`${frontPane} .xterm-cursor-pointer`);
+  const clicks = () => page.evaluate(() => window.clicks);
+
+  await page.mouse.move(x(1), y);
+  await page.keyboard.type(`clear; printf '%b %b %b %b\\n' '${fileLink}' '${webLink}' '${literalLink}' '${directoryLink}'`);
+  await page.keyboard.press('Enter');
+  await pointer.waitFor();
+  await page.locator(bar).hover();
+  await pointer.waitFor({ state: 'hidden' });
+  await page.mouse.move(x(1), y);
+  await pointer.waitFor();
+  await page.mouse.move(x(6), y);
+  await pointer.waitFor({ state: 'hidden' });
+  await page.mouse.click(x(6), y);
+  assert.deepEqual(await clicks(), []);
+  await page.mouse.click(x(1), y);
+  await until(async () => (await clicks()).length === 1);
+  assert.deepEqual((await clicks())[0], { type: 'file', machine, path: file, line: 12, column: 3 });
+
+  await page.mouse.click(x(10), y);
+  await until(async () => (await clicks()).length === 2);
+  await page.mouse.click(x(17), y);
+  await until(async () => (await clicks()).length === 3);
+  const [, literal, folder] = await clicks();
+  assert.deepEqual(literal, { type: 'file', machine, path: literalFile });
+  assert.deepEqual(folder, { type: 'directory', machine, path: directory });
+}));
+
+test('scrolling refreshes the OSC 8 link under a stationary pointer', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-osc8-scroll', lists, async ({ home, page }) => {
+  const file = join(home, 'file.ts');
+  writeFileSync(file, '');
+  await createWorkspace(page);
+  await openView(page, '终端');
+  await page.locator(shown).waitFor();
+  await page.evaluate(() => window.wangcai.subscribe('onclick', (file) => { window.clicked = file; }));
+  const view = await watch(test, home, newestSession(home));
+  const target = `\\033]8;;${pathToFileURL(file)}:`;
+  await typeUntil(page, shown, `clear; for ((n=1;n<=230;n++)); do printf '%b%d\\007LINK\\033]8;;\\007 %d\\n' '${target}' "$n" "$n"; done`, () => view.text().includes('LINK 230'));
+
+  const screen = await page.locator(`${frontPane} .xterm-screen`).boundingBox();
+  const { cols, rows } = view.size();
+  await page.mouse.move(screen.x + screen.width / cols * 1.5, screen.y + screen.height / rows * 2.5);
+  await page.locator(`${frontPane} .xterm-cursor-pointer`).waitFor();
+  const viewport = page.locator(`${frontPane} .xterm-viewport`);
+  const scrollTop = () => viewport.evaluate((element) => element.scrollTop);
+  const bottom = await scrollTop();
+  await page.mouse.wheel(0, -screen.height * 3);
+  await until(async () => (await scrollTop()) < bottom - screen.height);
+  await page.mouse.down();
+  await page.mouse.up();
+  const clicked = () => page.evaluate(() => window.clicked);
+  await until(clicked);
+  const { path, line } = await clicked();
+  assert.equal(path, file);
+  assert.ok(line < 230 - rows, 'the click uses a link from the earlier viewport');
 }));
 
 test('a pane attaches again when the socket to the node drops', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-socket', lists, async ({ home, page }) => {
