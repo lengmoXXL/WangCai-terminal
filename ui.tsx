@@ -29,7 +29,8 @@ const xtermTheme = (theme: Theme) => ({ ...theme, selectionBackground: theme.sel
 
 function TerminalPane({ context, workspaceId, sessionId, active }: { context: UiContext; workspaceId: string; sessionId: string; active: boolean }) {
   const element = useRef<HTMLDivElement>(null);
-  const [error, setError] = useState('');
+  // The card in the corner leaves after seconds; the pane keeps its own small cue for as long as it is reconnecting.
+  const [reconnecting, setReconnecting] = useState(false);
 
   useEffect(() => {
     const term = new Terminal({
@@ -63,7 +64,7 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
     });
     term.open(element.current!);
     registerFileLinks(term, (uri) => {
-      void context.ui.request('click', { workspaceId, uri }).catch((error: Error) => setError(error.message));
+      void context.ui.request('click', { workspaceId, uri }).catch((error: Error) => context.notify.error(error.message));
     });
     // The rows are drawn on a canvas: the DOM renderer rebuilds the elements of every row a frame changes.
     try {
@@ -77,6 +78,7 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
     let ready = false;
     let socket: WebSocket | undefined;
     let attempt = 0;
+    let down = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let shown = element.current!.offsetWidth > 0;
     let frame = 0;
@@ -103,7 +105,13 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
     const reconnect = (error: Error) => {
       if (!alive || retry !== undefined) return;
       ready = false;
-      setError(`${error.message}，正在重连…`);
+      // The card is shown once, on the way down: a retry every few seconds would repeat it, and identical cards are
+      // deduped anyway. The pane's own cue stays until a snapshot says the shell is back.
+      if (!down) {
+        down = true;
+        setReconnecting(true);
+        context.notify.error(`${error.message}，正在重连…`);
+      }
       retry = setTimeout(() => void connect(), Math.min(1000 * 2 ** attempt++, 5000));
     };
     // The app hands out another port when it reconnects, so every attempt asks for the address again.
@@ -123,7 +131,7 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
         if (!alive) return;
         if (typeof data === 'string') {
           const reply = JSON.parse(data);
-          if (reply.error) setError(reply.error);
+          if (reply.error) context.notify.error(reply.error);
           return;
         }
         const bytes = new Uint8Array(data);
@@ -131,9 +139,10 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
         const event = JSON.parse(decoder.decode(bytes.subarray(4, 4 + length))) as { event: string; rows: number; cols: number };
         const payload = bytes.subarray(4 + length);
         if (event.event === 'snapshot') {
-          setError('');
           replaying = true;
           ready = true;
+          down = false;
+          setReconnecting(false);
           chunks = [];
           term.reset();
           term.resize(event.cols, event.rows);
@@ -178,7 +187,7 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
 
   return <div className="terminal-pane" hidden={!active}>
     <div className="terminal-surface" ref={element} />
-    {error && <div className="terminal-message error" role="alert">{error}</div>}
+    {reconnecting && <div className="terminal-reconnecting" role="status">正在重连…</div>}
   </div>;
 }
 
@@ -188,7 +197,6 @@ const fronts = new Map<string, string>();
 function TerminalSessions({ context, view }: { context: UiContext; view: TerminalView }) {
   const [sessions, setSessions] = useState(view.sessions);
   const [front, setFront] = useState(() => (sessions.find((item) => item.sessionId === fronts.get(view.workspaceId)) ?? sessions[0]).sessionId);
-  const [error, setError] = useState('');
   // The shell whose name is being typed, and what the field holds while it is.
   const [renaming, setRenaming] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -200,16 +208,16 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
     pick(sessions[(at + direction + sessions.length) % sessions.length].sessionId);
   };
   const create = async () => {
-    if (!activeTerminal) { setError(noTerminal); return; }
+    if (!activeTerminal) { context.notify.warn(noTerminal); return; }
     try {
       const next = await context.ui.request<TerminalView>('create', activeTerminal);
       setSessions(next.sessions);
       pick(next.sessions.at(-1)!.sessionId);
-    } catch (failure) { setError((failure as Error).message); }
+    } catch (failure) { context.notify.error((failure as Error).message); }
   };
   const kill = async (sessionId: string) => {
     try { await context.ui.request('kill', { workspaceId: view.workspaceId, sessionId }); }
-    catch (failure) { setError((failure as Error).message); return; }
+    catch (failure) { context.notify.error((failure as Error).message); return; }
     const at = sessions.findIndex((item) => item.sessionId === sessionId);
     const rest = sessions.filter((item) => item.sessionId !== sessionId);
     // The last shell is the tab itself, which the window closes; closing it is what takes the tab's own entry away.
@@ -232,7 +240,7 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
     try {
       await context.ui.request('rename', { workspaceId: view.workspaceId, sessionId, title: name });
       setSessions(sessions.map((item) => item.sessionId === sessionId ? { ...item, title: name } : item));
-    } catch (failure) { setError((failure as Error).message); }
+    } catch (failure) { context.notify.error((failure as Error).message); }
   };
 
   // A key that shows this view leaves the keys on the page, so the shell in front takes them; Ctrl+Shift+Q leaves them
@@ -283,7 +291,6 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
       </div>)}
       <button className="terminal-new" aria-label="新建终端" onClick={() => void create()}>+</button>
     </div>
-    {error && <div className="terminal-message error" role="alert">{error}</div>}
     {sessions.map((item) => <TerminalPane key={item.sessionId} context={context} workspaceId={view.workspaceId}
       sessionId={item.sessionId} active={item.sessionId === front} />)}
   </div>;
@@ -306,40 +313,25 @@ function openView(context: UiContext, view: TerminalView) {
   });
 }
 
-function showMessage(context: UiContext, id: string, message: string, workspaceId?: string) {
-  context.host.tabs({
-    id, title: '终端', tooltip: message, workspaceId,
-    mount(container: HTMLElement) {
-      container.classList.add('wangcai-terminal');
-      container.style.fontFamily = profile.font.family;
-      const text = document.createElement('div');
-      text.className = 'terminal-message';
-      text.textContent = message;
-      container.append(text);
-      return { dispose: () => text.remove() };
-    },
-  });
-}
-
 const noTerminal = '请先打开一个工作区终端';
 
 export function open(context: UiContext, record?: TabRecord) {
   if (record) {
-    // A remembered tab: the message one has no session left to describe.
-    if (record.id === 'message') showMessage(context, 'message', noTerminal, record.workspaceId);
-    else void context.ui.request<TerminalView>('describe', record.workspaceId)
+    // A remembered message tab has no session left to describe, and nothing left to say: it is not opened again.
+    if (record.id === 'message') return;
+    void context.ui.request<TerminalView>('describe', record.workspaceId)
       .then((view) => openView(context, view))
-      .catch((error: Error) => showMessage(context, record.id, error.message, record.workspaceId));
+      .catch((error: Error) => context.notify.error(error.message));
     return;
   }
   const terminal = activeTerminal;
   if (!terminal) {
-    showMessage(context, 'message', noTerminal);
+    context.notify.warn(noTerminal);
     return;
   }
   void context.ui.request<TerminalView>('open', terminal)
     .then((view) => openView(context, view))
-    .catch((error: Error) => showMessage(context, 'message', error.message, terminal.workspaceId));
+    .catch((error: Error) => context.notify.error(error.message));
 }
 
 export function mount(_container: HTMLElement, context: UiContext) {

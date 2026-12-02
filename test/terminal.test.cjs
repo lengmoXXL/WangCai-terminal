@@ -60,10 +60,10 @@ test('the terminal view opens its own shell in the sidebar, reattaches it and ki
 
   let { page, close } = await open();
   await openView(page, '终端');
-  const notice = page.locator(`${panel} .terminal-message`);
+  const notice = page.locator('.notification.warn');
   await notice.waitFor();
-  assert.equal(await notice.textContent(), '请先打开一个工作区终端', 'without a workspace terminal the view explains itself');
-  await closeView(page);
+  assert.equal(await notice.locator('.notification-text').textContent(), '请先打开一个工作区终端', 'without a workspace terminal the view explains itself');
+  assert.equal(await page.locator(panel).count(), 0, 'the message is a card in the corner, not a tab of its own');
 
   await createWorkspace(page);
   const workspace = await page.evaluate(async () => (await window.wangcai.call('request', 'terminal-agent', 'config')).workspaces[0]);
@@ -322,9 +322,18 @@ test('a pane attaches again when the socket to the node drops', { timeout: 18000
   await typeUntil(page, shown, "printf 'BEFORE_DROP_%s\\n' ok", () => view.text().includes('BEFORE_DROP_ok'));
   assert.equal(await page.evaluate(() => window.__sockets.length), 1, 'the pane reads from a socket of its own');
   await page.evaluate(() => window.__sockets.at(-1).close());
+  const drop = page.locator('.notification.error');
+  await drop.waitFor();
+  assert.equal(await drop.locator('.notification-text').textContent(), '终端连接已断开，正在重连…', 'the drop is a card in the corner, not a banner in the pane');
+  // The card leaves after seconds, so the pane keeps a cue of its own while it reconnects, over the rows it still holds.
+  const cue = page.locator(`${frontPane} .terminal-reconnecting`);
+  await cue.waitFor();
+  assert.equal(await cue.textContent(), '正在重连…', 'the pane says it is reconnecting beyond the card');
+  assert.equal(await page.locator(`${frontPane} .xterm-screen`).count(), 1, 'the grid it already drew stays on screen');
   await until(() => page.evaluate(() => window.__sockets.length === 2));
   await typeUntil(page, shown, "printf 'AFTER_DROP_%s\\n' ok", () => view.text().includes('AFTER_DROP_ok'));
-  assert.equal(await page.locator(`${panel} .terminal-message.error`).count(), 0, 'a recovered pane says nothing about the drop');
+  await cue.waitFor({ state: 'detached' });
+  assert.match(readFileSync(join(home, '.local/share/wangcai/logs/terminal.log'), 'utf8'), /终端连接已断开，正在重连…/, 'the drop is written to the plugin log');
 }));
 
 test('a key that shows the view puts the keys in its terminal', { timeout: 180000 }, (test) => withHome('wangcai-terminal-keys', lists, async ({ home, open }) => {

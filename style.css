@@ -18,7 +18,10 @@
 .wangcai-terminal .terminal-rename:focus { outline: none; }
 /* The terminal runs to the pane's edges: a pad of the page's colour would read as a frame around whatever the
    program in it paints, which is its own background and rarely the page's. */
-.wangcai-terminal .terminal-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.wangcai-terminal .terminal-pane { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* The corner card leaves after seconds, so while the socket is down the pane keeps its own small cue over the rows
+   it still holds: a stale grid must not read as a live one. It takes no clicks and no room of the grid's own. */
+.wangcai-terminal .terminal-reconnecting { position: absolute; top: 6px; right: 8px; padding: 2px 8px; border-radius: 4px; background: var(--wc-overlay); color: var(--wc-muted); font-size: 12px; pointer-events: none; }
 /* Every shell of the tab stays attached and fed; the ones the bar does not have in front are only off screen. */
 .wangcai-terminal .terminal-pane[hidden] { display: none; }
 .wangcai-terminal .terminal-surface { flex: 1; min-height: 0; }
@@ -29,6 +32,3 @@
 /* Rows are elements only where the renderer falls back to the DOM: xterm rounds each row width but lays the glyphs
    out on the unrounded grid, so size rows to their content. */
 .wangcai-terminal .terminal-surface .xterm-rows > div { width: max-content !important; }
-.wangcai-terminal .terminal-message { flex-shrink: 0; color: var(--wc-muted); font-size: 11px; padding: 6px; }
-.wangcai-terminal > .terminal-message { padding: 10px; }
-.wangcai-terminal .terminal-message.error { color: var(--wc-red); overflow-wrap: anywhere; }
