@@ -25,7 +25,7 @@ interface Shell { session: string; title: string; cwd: string }
 interface TerminalTab { machine: Machine; name: string; shells: Shell[] }
 
 export async function activate(context: MainContext) {
-  // What this plugin keeps between runs: a record per file, read once and written back whole.
+  // Each record is read once and replaced atomically.
   function record<T>(name: string, empty: T) {
     const file = join(context.host.dataDirectory, name);
     const value = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as T : empty;
@@ -39,40 +39,71 @@ export async function activate(context: MainContext) {
   const terminals = record<Record<string, TerminalTab>>('sessions.json', {});
   // The last shell number handed out in each workspace: numbers only grow, so a closed shell's number is not reused.
   const numbers = record<Record<string, number>>('numbers.json', {});
-  const connections = new Map<string, MachineConnection>();
+  const lifetime = new AbortController();
+  const connections = new Map<string, Promise<MachineConnection>>();
+  const operations = new Map<string, Promise<unknown>>();
   const homes = new Map<string, Promise<string>>();
   const handlers: (() => void)[] = [];
   const key = (machine: Machine) => machine.host ?? machine.id;
 
-  async function connection(machine: Machine) {
-    const existing = connections.get(key(machine));
+  function connection(machine: Machine) {
+    lifetime.signal.throwIfAborted();
+    const id = key(machine);
+    const existing = connections.get(id);
     if (existing) return existing;
-    const node = await context.connect(machine);
-    connections.set(key(machine), node);
-    return node;
+    const connected = context.connect(machine, lifetime.signal).catch((error: unknown) => {
+      connections.delete(id);
+      throw error;
+    });
+    connections.set(id, connected);
+    return connected;
+  }
+
+  function inWorkspace<T>(workspaceId: string, operation: () => T | Promise<T>) {
+    const result = (operations.get(workspaceId) ?? Promise.resolve()).catch(() => {}).then(() => {
+      lifetime.signal.throwIfAborted();
+      return operation();
+    });
+    operations.set(workspaceId, result);
+    const clear = () => { if (operations.get(workspaceId) === result) operations.delete(workspaceId); };
+    void result.then(clear, clear);
+    return result;
   }
 
   async function location(machine: Machine, node: MachineConnection, cwd: string) {
-    let home = homes.get(key(machine));
+    const id = key(machine);
+    let home = homes.get(id);
     if (!home) {
       home = node.subprocess.exec('/bin/sh', ['-c', 'printf %s "$HOME"'], { cwd: '/' })
         .then((result) => result.code === 0 ? Buffer.from(result.stdout).toString().trim() : '')
         .catch(() => '');
-      homes.set(key(machine), home);
+      homes.set(id, home);
     }
     return cwd === await home ? '~' : basename(cwd) || '/';
+  }
+
+  async function startShell(node: MachineConnection, tab: TerminalTab, title: string, cwd: string) {
+    lifetime.signal.throwIfAborted();
+    const session = await node.pty.create(initialSize, { cwd, label: `${tab.name} - ${title}` });
+    if (lifetime.signal.aborted) {
+      await node.pty.close(session.id).catch(() => {});
+      lifetime.signal.throwIfAborted();
+    }
+    return session.id;
   }
 
   // The tab as the window draws it: every shell of the workspace, named and placed.
   async function view(workspaceId: string): Promise<TerminalView> {
     const tab = tabOf(workspaceId);
     const node = await connection(tab.machine);
+    lifetime.signal.throwIfAborted();
     const live = new Set((await node.pty.list()).filter((item) => item.exit_code === null).map((item) => item.id));
     // A shell that died while the app was closed is replaced by one opened where it was, under the name it has.
     for (const shell of tab.shells) {
-      if (!live.has(shell.session)) shell.session = (await node.pty.create(initialSize, { cwd: shell.cwd, label: labelOf(tab, shell.title) })).id;
+      if (live.has(shell.session)) continue;
+      shell.session = await startShell(node, tab, shell.title, shell.cwd);
+      terminals.save();
     }
-    terminals.save();
     return {
       machine: tab.machine,
       workspaceId,
@@ -97,31 +128,30 @@ export async function activate(context: MainContext) {
     return `t${number}`;
   }
 
-  // The bar calls a shell by its number; the node's own list names the workspace it belongs to as well.
-  const labelOf = (tab: TerminalTab, title: string) => `${tab.name} - ${title}`;
-
   // A shell opened where the workspace's own terminal sits, added to the tab that workspace keeps.
   async function add(active: WorkspaceActive) {
-    const node = await connection(active.machine);
+    const tab = terminals.value[active.workspaceId] ?? { machine: active.machine, name: active.name, shells: [] };
     const cwd = await context.request<string>(workspaceAlias, 'cwd', { workspaceId: active.workspaceId });
-    const tab = terminals.value[active.workspaceId] ??= { machine: active.machine, name: active.name, shells: [] };
+    const node = await connection(tab.machine);
+    lifetime.signal.throwIfAborted();
     const title = nextTitle(active.workspaceId);
-    const session = await node.pty.create(initialSize, { cwd, label: labelOf(tab, title) });
-    tab.shells.push({ session: session.id, title, cwd });
+    const session = await startShell(node, tab, title, cwd);
+    tab.shells.push({ session, title, cwd });
+    terminals.value[active.workspaceId] = tab;
     terminals.save();
   }
 
-  handlers.push(context.ui.handle('open', async (active: WorkspaceActive) => {
+  handlers.push(context.ui.handle('open', (active: WorkspaceActive) => inWorkspace(active.workspaceId, async () => {
     if (!terminals.value[active.workspaceId]?.shells.length) await add(active);
     return view(active.workspaceId);
-  }));
-  handlers.push(context.ui.handle('create', async (active: WorkspaceActive) => {
+  })));
+  handlers.push(context.ui.handle('create', (active: WorkspaceActive) => inWorkspace(active.workspaceId, async () => {
     await add(active);
     return view(active.workspaceId);
-  }));
-  handlers.push(context.ui.handle('describe', (workspaceId: string) => view(workspaceId)));
-  handlers.push(context.ui.handle('address', (workspaceId: string) => {
-    const node = connections.get(key(tabOf(workspaceId).machine));
+  })));
+  handlers.push(context.ui.handle('describe', (workspaceId: string) => inWorkspace(workspaceId, () => view(workspaceId))));
+  handlers.push(context.ui.handle('address', async (workspaceId: string) => {
+    const node = await connections.get(key(tabOf(workspaceId).machine));
     if (!node) throw new Error('Machine is not connected');
     return `ws://localhost:${node.port}`;
   }));
@@ -160,30 +190,37 @@ export async function activate(context: MainContext) {
       type: stat.isDirectory ? 'directory' : 'file', machine, path, ...coordinates,
     } satisfies FileClick);
   }));
-  handlers.push(context.ui.handle('rename', ({ workspaceId, sessionId, title }: { workspaceId: string; sessionId: string; title: string }) => {
+  handlers.push(context.ui.handle('rename', ({ workspaceId, sessionId, title }: { workspaceId: string; sessionId: string; title: string }) => inWorkspace(workspaceId, () => {
     const shell = tabOf(workspaceId).shells.find((item) => item.session === sessionId);
     if (!shell) throw new Error('这个终端已经找不到了');
     shell.title = title;
     terminals.save();
-  }));
+  })));
   // One shell goes and the tab stays for the others; the last one takes the tab's own entry with it.
-  handlers.push(context.ui.handle('kill', async ({ workspaceId, sessionId }: { workspaceId: string; sessionId: string }) => {
+  handlers.push(context.ui.handle('kill', ({ workspaceId, sessionId }: { workspaceId: string; sessionId: string }) => inWorkspace(workspaceId, async () => {
     const tab = tabOf(workspaceId);
-    tab.shells = tab.shells.filter((shell) => shell.session !== sessionId);
+    const index = tab.shells.findIndex((shell) => shell.session === sessionId);
+    if (index < 0) return;
+    tab.shells.splice(index, 1);
     if (!tab.shells.length) delete terminals.value[workspaceId];
     terminals.save();
     try { await (await connection(tab.machine)).pty.close(sessionId); } catch { /* the session is gone either way */ }
-  }));
-  handlers.push(context.ui.handle('close', async (workspaceId: string) => {
-    const tab = tabOf(workspaceId);
+  })));
+  handlers.push(context.ui.handle('close', (workspaceId: string) => inWorkspace(workspaceId, async () => {
+    const tab = terminals.value[workspaceId];
+    if (!tab) return;
     delete terminals.value[workspaceId];
     terminals.save();
     const node = await connection(tab.machine);
     await Promise.all(tab.shells.map((shell) => node.pty.close(shell.session).catch(() => { /* the session is gone either way */ })));
-  }));
+  })));
 
-  return () => {
+  return async () => {
     for (const remove of handlers) remove();
-    for (const node of connections.values()) node.disconnect();
+    lifetime.abort();
+    // A create already sent to the machine needs the connection to close its unclaimed shell.
+    await Promise.allSettled(operations.values());
+    await Promise.allSettled([...connections.values()].map(async pending => (await pending).disconnect()));
+    connections.clear();
   };
 }

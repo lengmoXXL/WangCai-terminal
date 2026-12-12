@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Terminal } from '@xterm/xterm';
 import { ClipboardAddon } from '@xterm/addon-clipboard';
@@ -13,6 +13,7 @@ import '@xterm/xterm/css/xterm.css';
 import './style.css';
 
 export const title = '终端';
+const tabId = 'terminal';
 
 const concat = (chunks: Uint8Array[]) => {
   const joined = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
@@ -195,39 +196,53 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
 const fronts = new Map<string, string>();
 
 function TerminalSessions({ context, view }: { context: UiContext; view: TerminalView }) {
-  const [sessions, setSessions] = useState(view.sessions);
-  const [front, setFront] = useState(() => (sessions.find((item) => item.sessionId === fronts.get(view.workspaceId)) ?? sessions[0]).sessionId);
-  // The shell whose name is being typed, and what the field holds while it is.
+  const [{ sessions, front }, setBar] = useState(() => {
+    const remembered = fronts.get(view.workspaceId);
+    const front = view.sessions.find(item => item.sessionId === remembered) ?? view.sessions[0];
+    return { sessions: view.sessions, front: front.sessionId };
+  });
+  const [creating, setCreating] = useState(0);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const element = useRef<HTMLDivElement>(null);
 
-  const pick = (sessionId: string) => { fronts.set(view.workspaceId, sessionId); setFront(sessionId); };
+  useLayoutEffect(() => {
+    if (front) fronts.set(view.workspaceId, front);
+    else if (!creating) {
+      fronts.delete(view.workspaceId);
+      void context.global.publish('core:close-tab', { plugin: 'terminal', id: tabId, workspaceId: view.workspaceId } satisfies TabRecord);
+    }
+  }, [context, view.workspaceId, front, creating]);
+
+  const pick = (sessionId: string) => setBar(current => ({ ...current, front: sessionId }));
   const step = (direction: number) => {
     const at = sessions.findIndex((item) => item.sessionId === front);
     pick(sessions[(at + direction + sessions.length) % sessions.length].sessionId);
   };
   const create = async () => {
-    if (!activeTerminal) { context.notify.warn(noTerminal); return; }
+    if (activeTerminal?.workspaceId !== view.workspaceId) { context.notify.warn(noTerminal); return; }
+    setCreating(count => count + 1);
     try {
       const next = await context.ui.request<TerminalView>('create', activeTerminal);
-      setSessions(next.sessions);
-      pick(next.sessions.at(-1)!.sessionId);
+      setBar({ sessions: next.sessions, front: next.sessions.at(-1)!.sessionId });
     } catch (failure) { context.notify.error((failure as Error).message); }
+    finally { setCreating(count => count - 1); }
   };
   const kill = async (sessionId: string) => {
     try { await context.ui.request('kill', { workspaceId: view.workspaceId, sessionId }); }
     catch (failure) { context.notify.error((failure as Error).message); return; }
-    const at = sessions.findIndex((item) => item.sessionId === sessionId);
-    const rest = sessions.filter((item) => item.sessionId !== sessionId);
-    // The last shell is the tab itself, which the window closes; closing it is what takes the tab's own entry away.
-    if (!rest.length) { void context.global.publish('core:close-tab', null); return; }
-    // The pane going away takes the focus with it, so the page holds the keys until the shell beside it takes them.
-    if (front === sessionId) {
-      element.current?.closest<HTMLElement>('[data-plugin]')?.focus();
-      pick(rest[Math.max(at - 1, 0)].sessionId);
+    // Only hold focus for the pane being removed. The user may already be typing in another one.
+    if (fronts.get(view.workspaceId) === sessionId && element.current?.contains(document.activeElement)) {
+      element.current.closest<HTMLElement>('[data-plugin]')?.focus();
     }
-    setSessions(rest);
+    // Other closes or selections may have completed while the shell was stopping.
+    setBar(current => {
+      const at = current.sessions.findIndex(item => item.sessionId === sessionId);
+      if (at < 0) return current;
+      const rest = current.sessions.filter(item => item.sessionId !== sessionId);
+      const next = current.front === sessionId ? rest[Math.max(at - 1, 0)]?.sessionId ?? '' : current.front;
+      return { sessions: rest, front: next };
+    });
   };
 
   // What the page draws is a terminal, and the keys of the page belong to the shell the bar has in front.
@@ -239,7 +254,7 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
     if (!name || name === sessions.find((item) => item.sessionId === sessionId)?.title) return;
     try {
       await context.ui.request('rename', { workspaceId: view.workspaceId, sessionId, title: name });
-      setSessions(sessions.map((item) => item.sessionId === sessionId ? { ...item, title: name } : item));
+      setBar(current => ({ ...current, sessions: current.sessions.map(item => item.sessionId === sessionId ? { ...item, title: name } : item) }));
     } catch (failure) { context.notify.error((failure as Error).message); }
   };
 
@@ -259,7 +274,7 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
   // the keys of its own while it is open.
   useEffect(() => {
     const page = element.current?.closest<HTMLElement>('[data-plugin]');
-    if (!page) return;
+    if (!page || !front) return;
     return bindKeys(page, [
       { keys: '<C-S-h>', run: () => step(-1) },
       { keys: '<C-S-l>', run: () => step(1) },
@@ -298,7 +313,7 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
 
 function openView(context: UiContext, view: TerminalView) {
   context.host.tabs({
-    id: 'terminal', title, tooltip: view.machine.name, workspaceId: view.workspaceId,
+    id: tabId, title, tooltip: view.machine.name, workspaceId: view.workspaceId,
     onClose: () => { void context.ui.request('close', view.workspaceId).catch(() => {}); },
     mount(container: HTMLElement) {
       container.classList.add('wangcai-terminal');
@@ -316,20 +331,16 @@ function openView(context: UiContext, view: TerminalView) {
 const noTerminal = '请先打开一个工作区终端';
 
 export function open(context: UiContext, record?: TabRecord) {
-  if (record) {
-    // A remembered message tab has no session left to describe, and nothing left to say: it is not opened again.
-    if (record.id === 'message') return;
-    void context.ui.request<TerminalView>('describe', record.workspaceId)
-      .then((view) => openView(context, view))
-      .catch((error: Error) => context.notify.error(error.message));
-    return;
-  }
-  const terminal = activeTerminal;
-  if (!terminal) {
+  // Older versions saved notification tabs with no shell to restore.
+  if (record?.id === 'message') return;
+  if (!record && !activeTerminal) {
     context.notify.warn(noTerminal);
     return;
   }
-  void context.ui.request<TerminalView>('open', terminal)
+  const request = record
+    ? context.ui.request<TerminalView>('describe', record.workspaceId)
+    : context.ui.request<TerminalView>('open', activeTerminal);
+  void request
     .then((view) => openView(context, view))
     .catch((error: Error) => context.notify.error(error.message));
 }
