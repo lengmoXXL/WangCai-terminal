@@ -26,16 +26,10 @@ const createWorkspace = async (page) => {
   await terminalShows(page, /\S/);
 };
 
-/** Opens a view in the sidebar, showing the sidebar first when it is off screen. */
+/** Opens a view in the sidebar; the permanent tab is drawn once a workspace is in front. */
 const openView = async (page, name) => {
-  const newTab = page.getByRole('button', { name: '新建侧栏标签页' });
-  if (!(await newTab.isVisible())) await page.getByRole('button', { name: '切换右侧栏' }).click();
-  await newTab.click();
-  await page.locator('#view-menu').getByRole('button', { name, exact: true }).click();
+  await page.getByRole('tablist', { name: '侧栏标签页' }).getByRole('tab', { name, exact: true }).click();
 };
-
-/** Closes the sidebar tab that is selected. */
-const closeView = (page) => page.locator('.sidebar-tab:has([aria-selected=true]) .close-tab').click();
 
 // Every panel of this plugin, hidden ones included, and that panel as the window shows it.
 const panel = '.sidebar-panel[data-plugin=terminal]';
@@ -43,4 +37,4 @@ const shown = `${panel}:visible`;
 /** The pane of the shell the sidebar tab has in front. */
 const frontPane = `${shown} .terminal-pane:not([hidden])`;
 
-module.exports = { lists, ACTIVE_TERMINAL, createWorkspace, openView, closeView, panel, shown, frontPane };
+module.exports = { lists, ACTIVE_TERMINAL, createWorkspace, openView, panel, shown, frontPane };

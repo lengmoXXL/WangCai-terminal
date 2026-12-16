@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const { until, withWindow } = require('@lengmoxxl/wangcai-testkit');
 const { lists, createWorkspace, openView, shown, frontPane } = require('./terminal-ui.cjs');
 
-test('closing the last shell leaves a tab selected during the close alone', () => withWindow('terminal-switch', lists, async ({ page }) => {
+test('closing the last shell leaves the selected permanent tab alone', () => withWindow('terminal-switch', lists, async ({ page }) => {
   await createWorkspace(page);
   await openView(page, '文件');
   await page.locator('.sidebar-panel[data-plugin=files]:visible').waitFor();
@@ -13,9 +13,9 @@ test('closing the last shell leaves a tab selected during the close alone', () =
     document.querySelector('.sidebar-tab [role=tab]').click();
   });
   const tabs = page.locator('.sidebar-tab:visible [role=tab]');
-  await until(async () => await tabs.count() === 1);
-  assert.deepEqual(await tabs.allTextContents(), ['文件']);
-  assert.equal(await tabs.getAttribute('aria-selected'), 'true');
+  await until(async () => await tabs.count() === 2);
+  assert.deepEqual(await tabs.allTextContents(), ['文件', '终端']);
+  assert.equal(await tabs.first().getAttribute('aria-selected'), 'true');
 }));
 
 test('two simultaneous closes remove both shells and keep the remaining one selected', () => withWindow('terminal-closes', lists, async ({ page }) => {

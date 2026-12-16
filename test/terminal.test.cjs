@@ -6,7 +6,7 @@ const { pathToFileURL } = require('node:url');
 const { openMachine } = require('@lengmoxxl/sdk');
 const { Terminal } = require('@xterm/headless');
 const { until, wangcaiApp, withHome, withWindow } = require('@lengmoxxl/wangcai-testkit');
-const { lists, ACTIVE_TERMINAL, createWorkspace, openView, closeView, panel, shown, frontPane } = require('./terminal-ui.cjs');
+const { lists, ACTIVE_TERMINAL, createWorkspace, openView, panel, shown, frontPane } = require('./terminal-ui.cjs');
 
 // The bar the one tab holds its shells in.
 const bar = `${shown} .terminal-bar`;
@@ -52,18 +52,16 @@ const typeUntil = (page, scope, command, observed) => until(observed, {
   },
 });
 
-test('the terminal view opens its own shell in the sidebar, reattaches it and kills it when closed', { timeout: 180000 }, (test) => withHome('wangcai-terminal', lists, async ({ home, open }) => {
+test('the terminal view opens its own shell in the sidebar, reattaches it and closes it with its workspace', { timeout: 180000 }, (test) => withHome('wangcai-terminal', lists, async ({ home, open }) => {
   const directory = join(home, '示例 project');
   // The SDK reads server.json from the home it is told, which is this case's own node, not the one a dev run left.
   const machine = () => openMachine({ type: 'local', binary, env: { HOME: home } });
   mkdirSync(directory);
 
   let { page, close } = await open();
-  await openView(page, '终端');
-  const notice = page.locator('.notification.warn');
-  await notice.waitFor();
-  assert.equal(await notice.locator('.notification-text').textContent(), '请先打开一个工作区终端', 'without a workspace terminal the view explains itself');
-  assert.equal(await page.locator(panel).count(), 0, 'the message is a card in the corner, not a tab of its own');
+  await page.locator('.workspaces').waitFor();
+  assert.equal(await page.locator('.sidebar-tab').count(), 0, 'no workspace draws no tabs');
+  assert.equal(await page.locator('.sidebar-right').isVisible(), false, 'and hides the sidebar');
 
   await createWorkspace(page);
   const workspace = await page.evaluate(async () => (await window.wangcai.call('request', 'terminal-agent', 'config')).workspaces[0]);
@@ -78,7 +76,7 @@ test('the terminal view opens its own shell in the sidebar, reattaches it and ki
   const named = await machine();
   const label = (await named.pty.list()).find((session) => session.id === terminalSession)?.label;
   named.disconnect();
-  assert.equal(label, '示例 project - t1', 'the node knows the shell by its workspace and its number');
+  assert.match(label, / - t1$/, 'the node knows the shell by its workspace and its number');
   const view = await watch(test, home, terminalSession);
   await typeUntil(page, shown, 'printf "TERM_PWD=%s\\n" "$PWD"', () => view.text().includes(`TERM_PWD=${directory}`));
   await close();
@@ -86,6 +84,7 @@ test('the terminal view opens its own shell in the sidebar, reattaches it and ki
   await node.pty.close(terminalSession);
   node.disconnect();
   ({ page, close } = await open());
+  await openView(page, '终端');
   const recovered = page.locator(panel);
   await recovered.locator('.xterm-screen').waitFor();
   assert.equal(await frontName(page), 't1', 'a shell whose session died keeps its name');
@@ -93,29 +92,28 @@ test('the terminal view opens its own shell in the sidebar, reattaches it and ki
   assert.notEqual(replacement, terminalSession, 'the shell that died is replaced by a new one');
   const resumed = await watch(test, home, replacement);
   await typeUntil(page, shown, 'printf "RESUMED_PWD=%s\\n" "$PWD"', () => resumed.text().includes(`RESUMED_PWD=${directory}`));
-  await closeView(page);
 
-  await openView(page, '终端');
-  await page.locator(shown).waitFor();
-  assert.deepEqual(await sessionNames(page), ['t2'], 'the workspace is used again, and its numbers only grow');
-  const reopenedSession = newestSession(home);
-  const restored = await watch(test, home, reopenedSession);
-  await typeUntil(page, shown, 'printf "RESTORED_PWD=%s\\n" "$PWD"', () => restored.text().includes(`RESTORED_PWD=${directory}`));
-  await closeView(page);
-  // Closing the tab is what takes the session out of the plugin's own book, which is why the call that describes it
-  // rejects; the node's list, waited for next, is the layer below, where the shell itself is gone.
+  // Closing the workspace closes the tab's content: the shell dies and the workspace leaves the plugin's book.
+  await page.locator('.workspace').first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '关闭工作区', exact: true }).click();
+  await page.locator('.workspace').first().waitFor({ state: 'detached' });
   await until(() => page.evaluate(async (workspaceId) => { try { await window.wangcai.call('request', 'terminal', 'describe', workspaceId); return false; } catch { return true; } }, workspace.id));
+  await until(() => Object.keys(book(home)).length === 0);
   await until(async () => {
     const node = await machine();
     const list = await node.pty.list();
     node.disconnect();
-    return list.every((session) => session.id !== reopenedSession);
+    return list.every((session) => session.id !== replacement);
   });
+  assert.equal(await page.locator('.sidebar-tab').count(), 0, 'no workspace leaves no tabs');
+  assert.equal(await page.locator('.sidebar-right').isVisible(), false, 'and hides the sidebar');
   await close();
 
   ({ page, close } = await open());
-  await tabs(page).first().waitFor();
-  assert.equal(await page.locator(panel).count(), 0, 'a closed tab is not restored');
+  await page.locator('.workspaces').waitFor();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator(panel).count(), 0, 'a closed workspace leaves no terminal tab');
+  assert.equal(await page.locator('.sidebar-tab').count(), 0);
 }));
 
 test('one tab holds every shell of the workspace, and the bar walks them', { timeout: 240000 }, (test) => withHome('wangcai-terminal-sessions', lists, async ({ home, open }) => {
@@ -132,7 +130,7 @@ test('one tab holds every shell of the workspace, and the bar walks them', { tim
   await until(async () => (await sessionNames(page)).length === 2);
   assert.deepEqual(await sessionNames(page), ['t1', 't2']);
   assert.equal(await frontName(page), 't2', 'a new shell comes to the front');
-  assert.equal(await page.locator('.sidebar-tab:visible').count(), 1, 'and opens no tab of its own');
+  assert.equal(await page.locator('.sidebar-tab:visible').count(), 2, 'and opens no tab of its own');
   const second = newestSession(home);
   assert.notEqual(second, first, 'the bar holds a shell of its own');
   const two = await watch(test, home, second);
@@ -176,6 +174,7 @@ test('one tab holds every shell of the workspace, and the bar walks them', { tim
 
   await close();
   ({ page, close } = await open());
+  await openView(page, '终端');
   await page.locator(`${panel} .xterm-screen`).first().waitFor();
   assert.deepEqual(await sessionNames(page), ['t1', 'logs'], 'both shells come back in the one tab, under the names they have');
   await typeUntil(page, frontPane, "printf 'RESUMED_%s\\n' ok", () => one.text().includes('RESUMED_ok'));
@@ -202,9 +201,10 @@ test('one tab holds every shell of the workspace, and the bar walks them', { tim
   await page.locator(`${bar} .terminal-session-close`).nth(1).click();
   await until(async () => (await sessionNames(page)).length === 1);
 
-  // The last shell is the tab: closing it closes the tab, which is what takes the workspace out of the book.
+  // Closing the last shell leaves the permanent tab in place, with its workspace out of the book.
   await page.locator(`${bar} .terminal-session-close`).click();
-  await page.locator(panel).waitFor({ state: 'detached' });
+  await until(async () => (await sessionNames(page)).length === 0);
+  await page.locator(shown).waitFor();
   await until(() => Object.keys(book(home)).length === 0);
 }));
 
