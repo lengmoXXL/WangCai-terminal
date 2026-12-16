@@ -25,8 +25,26 @@ const concat = (chunks: Uint8Array[]) => {
 let profile: Settings;
 let activeTerminal: WorkspaceActive | null = null;
 
-// xterm names the selection by its own word, and takes the rest of the tokens as they are.
-const xtermTheme = (theme: Theme) => ({ ...theme, selectionBackground: theme.selection });
+// xterm names the selection by its own word, and takes the rest of the tokens as they are. Unfocused, its block cursor
+// takes the editor's dim block instead of an outline: the cursor colour mixed with the background at 40%, with the
+// character kept in the foreground colour rather than hidden behind the accent.
+const inactiveCursor = (theme: Theme) => {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 1;
+  const context = canvas.getContext('2d', { willReadFrequently: true })!;
+  context.fillStyle = theme.background;
+  context.fillRect(0, 0, 1, 1);
+  context.globalAlpha = 0.4;
+  context.fillStyle = theme.cursor;
+  context.fillRect(0, 0, 1, 1);
+  const [r, g, b] = context.getImageData(0, 0, 1, 1).data;
+  return `rgb(${r}, ${g}, ${b})`;
+};
+const xtermTheme = (theme: Theme, focused = true) => ({
+  ...theme,
+  selectionBackground: theme.selection,
+  ...(!focused && { cursor: inactiveCursor(theme), cursorAccent: theme.foreground }),
+});
 
 function TerminalPane({ context, workspaceId, sessionId, active }: { context: UiContext; workspaceId: string; sessionId: string; active: boolean }) {
   const element = useRef<HTMLDivElement>(null);
@@ -38,7 +56,8 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
       fontSize: profile.font.size, lineHeight: profile.font.lineHeight,
       fontFamily: profile.font.family,
       scrollback: 10_000,
-      theme: xtermTheme(profile.theme),
+      cursorInactiveStyle: 'block',
+      theme: xtermTheme(profile.theme, false),
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -64,6 +83,14 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
       return true;
     });
     term.open(element.current!);
+    let focused = false;
+    let currentTheme = profile.theme;
+    const applyTheme = () => { term.options.theme = xtermTheme(currentTheme, focused); };
+    const textarea = term.textarea!;
+    const onFocus = () => { focused = true; applyTheme(); };
+    const onBlur = () => { focused = false; applyTheme(); };
+    textarea.addEventListener('focus', onFocus);
+    textarea.addEventListener('blur', onBlur);
     registerFileLinks(term, (uri) => {
       void context.ui.request('click', { workspaceId, uri }).catch((error: Error) => context.notify.error(error.message));
     });
@@ -176,11 +203,13 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
     shownObserver.observe(element.current!);
     // A switch of theme reaches the grid that is already on screen: xterm keeps its colours in its own options, so
     // nothing here follows the --wc-* tokens the rest of the window reads.
-    const offTheme = context.global.subscribe<Theme>('theme', (theme) => { term.options.theme = xtermTheme(theme); });
+    const offTheme = context.global.subscribe<Theme>('theme', (theme) => { currentTheme = theme; applyTheme(); });
     return () => {
       alive = false;
       clearTimeout(retry);
       cancelAnimationFrame(frame);
+      textarea.removeEventListener('focus', onFocus);
+      textarea.removeEventListener('blur', onBlur);
       input.dispose(); resize.dispose(); observer.disconnect(); shownObserver.disconnect(); offTheme();
       socket?.close(); term.dispose();
     };
