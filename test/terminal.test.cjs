@@ -8,6 +8,8 @@ const { Terminal } = require('@xterm/headless');
 const { until, wangcaiApp, withHome, withWindow } = require('@lengmoxxl/wangcai-testkit');
 const { lists, ACTIVE_TERMINAL, createWorkspace, openView, panel, shown, frontPane } = require('./terminal-ui.cjs');
 
+const windowTopic = (topic) => `\u001fwindow:${topic}`;
+
 // The bar the one tab holds its shells in.
 const bar = `${shown} .terminal-bar`;
 const sessionNames = (page) => page.locator(`${bar} [role=tab]`).allTextContents();
@@ -238,10 +240,10 @@ test('clicking an OSC 8 file or directory link publishes onclick', { timeout: 18
     const { active } = await window.wangcai.call('request', 'terminal-agent', 'config');
     return window.wangcai.call('request', 'terminal', 'describe', active);
   });
-  await page.evaluate(() => {
+  await page.evaluate((topic) => {
     window.clicks = [];
-    window.wangcai.subscribe('onclick', (file) => window.clicks.push(file));
-  });
+    window.wangcai.subscribe(topic, (file) => window.clicks.push(file));
+  }, windowTopic('onclick'));
   const view = await watch(test, home, newestSession(home));
   await typeUntil(page, shown, "clear; printf 'PLAIN\\n'", () => view.text().includes('PLAIN') && !view.text().includes('printf'));
   const screen = await page.locator(`${panel} .xterm-screen`).boundingBox();
@@ -282,7 +284,7 @@ test('scrolling refreshes the OSC 8 link under a stationary pointer', { timeout:
   await createWorkspace(page);
   await openView(page, '终端');
   await page.locator(shown).waitFor();
-  await page.evaluate(() => window.wangcai.subscribe('onclick', (file) => { window.clicked = file; }));
+  await page.evaluate((topic) => window.wangcai.subscribe(topic, (file) => { window.clicked = file; }), windowTopic('onclick'));
   const view = await watch(test, home, newestSession(home));
   const target = `\\033]8;;${pathToFileURL(file)}:`;
   await typeUntil(page, shown, `clear; for ((n=1;n<=230;n++)); do printf '%b%d\\007LINK\\033]8;;\\007 %d\\n' '${target}' "$n" "$n"; done`, () => view.text().includes('LINK 230'));

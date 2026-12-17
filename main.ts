@@ -186,7 +186,7 @@ export async function activate(context: MainContext) {
       if (literalError !== undefined) throw literalError;
       return;
     }
-    await context.global.publish('onclick', {
+    await context.window.publish('onclick', {
       type: stat.isDirectory ? 'directory' : 'file', machine, path, ...coordinates,
     } satisfies FileClick);
   }));

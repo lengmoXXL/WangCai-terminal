@@ -239,7 +239,7 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
     if (front) fronts.set(view.workspaceId, front);
     else if (!creating) {
       fronts.delete(view.workspaceId);
-      void context.global.publish('core:close-tab', { plugin: 'terminal', id: tabId, workspaceId: view.workspaceId } satisfies TabRecord);
+      void context.window.publish('core:close-tab', { plugin: 'terminal', id: tabId, workspaceId: view.workspaceId } satisfies TabRecord);
     }
   }, [context, view.workspaceId, front, creating]);
 
