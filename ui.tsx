@@ -83,6 +83,8 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
       return true;
     });
     term.open(element.current!);
+    // The grid is sized over the column the viewport's bar would take.
+    element.current!.querySelector('.xterm-viewport')?.setAttribute('data-wc-scrollbar-hidden', '');
     let focused = false;
     let currentTheme = profile.theme;
     const applyTheme = () => { term.options.theme = xtermTheme(currentTheme, focused); };
@@ -314,7 +316,7 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
   }, [sessions, front]);
 
   return <div className="terminal-view" ref={element}>
-    <div className="terminal-bar" role="tablist" aria-label="终端会话">
+    <div className="terminal-bar" role="tablist" aria-label="终端会话" data-wc-scrollbar-hidden="">
       {sessions.map((item) => <div className="terminal-session" key={item.sessionId}>
         {/* Enter takes the name; leaving the field any other way leaves the name as it was. */}
         {renaming === item.sessionId

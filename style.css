@@ -3,7 +3,6 @@
 .wangcai-terminal .terminal-view { height: 100%; display: flex; flex-direction: column; }
 /* The bar of shells the one tab holds, above the grid: it says which shell the pane is reading. */
 .wangcai-terminal .terminal-bar { display: flex; flex-shrink: 0; align-items: center; gap: 2px; padding: 2px 4px; overflow-x: auto; background: var(--wc-surface); box-shadow: inset 0 -1px 0 var(--wc-border); font-size: 12px; }
-.wangcai-terminal .terminal-bar::-webkit-scrollbar { display: none; }
 .wangcai-terminal .terminal-session { display: flex; align-items: center; flex-shrink: 0; max-width: 160px; border-radius: 4px; }
 .wangcai-terminal .terminal-session:has([aria-selected=true]) { background: var(--wc-background); }
 .wangcai-terminal .terminal-bar button { border: 0; background: transparent; color: var(--wc-muted); font: inherit; cursor: pointer; }
@@ -27,8 +26,6 @@
 .wangcai-terminal .terminal-surface { flex: 1; min-height: 0; }
 /* A grid is whole columns wide, so what the pane has left over is split between its two edges rather than left at one. */
 .wangcai-terminal .terminal-surface .xterm-screen { margin: 0 auto; }
-/* No bar: the grid is sized over the column one would take, and the wheel scrolls the scrollback. */
-.wangcai-terminal .xterm-viewport::-webkit-scrollbar { display: none; }
 /* Rows are elements only where the renderer falls back to the DOM: xterm rounds each row width but lays the glyphs
    out on the unrounded grid, so size rows to their content. */
 .wangcai-terminal .terminal-surface .xterm-rows > div { width: max-content !important; }
