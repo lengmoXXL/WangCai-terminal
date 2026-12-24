@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { lists, createWorkspace, openView, frontPane } = require('./terminal-ui.cjs');
-const { until, withWindow } = require('@lengmoxxl/wangcai-testkit');
+const { withWindow, createWorkspace, openView, frontPane } = require('./terminal-ui.cjs');
+const { until } = require('@lengmoxxl/wangcai-testkit');
 
 // xterm writes the theme's background inline on the viewport, which is the one surface that carries it under either
 // renderer: the glyphs themselves go to a canvas when the WebGL addon loads.
@@ -20,7 +20,7 @@ const switchTo = async (page, name) => {
   await page.locator('.prompt-scrim').waitFor({ state: 'hidden' });
 };
 
-test('a switch of theme recolours the sidebar shell already on screen', { timeout: 180000 }, () => withWindow('wangcai-terminal-theme', lists, async ({ page, errors }) => {
+test('a switch of theme recolours the sidebar shell already on screen', { timeout: 180000 }, () => withWindow('wangcai-terminal-theme', async ({ page, errors }) => {
   await createWorkspace(page);
   await openView(page, '终端');
   await until(async () => (await painted(page)).scheme === 'dark');

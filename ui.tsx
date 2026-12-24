@@ -5,22 +5,28 @@ import { ClipboardAddon } from '@xterm/addon-clipboard';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import type { Theme, WorkspaceActive } from '@lengmoxxl/sdk';
-import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
+import type { PluginBridge } from '@lengmoxxl/sdk/bridge';
+import type { UiContext } from '@lengmoxxl/sdk/channel';
 import { bindKeys, pressIn } from '@lengmoxxl/sdk/keys';
 import { registerFileLinks } from './file-links';
+import { terminalOutput } from './output';
 import type { Settings, TerminalView } from './shared';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 
 export const title = '终端';
-const tabId = 'terminal';
 
-const concat = (chunks: Uint8Array[]) => {
-  const joined = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
-  let at = 0;
-  for (const chunk of chunks) { joined.set(chunk, at); at += chunk.length; }
-  return joined;
-};
+declare global { interface Window { wangcai: PluginBridge } }
+
+// Electron exposes WebSocketStream, which lets the terminal stop pulling packets between frames.
+declare class WebSocketStream {
+  constructor(url: string);
+  opened: Promise<{ readable: ReadableStream<ArrayBuffer | string>; writable: WritableStream<string> }>;
+  closed: Promise<unknown>;
+  close(): void;
+}
+
+type TerminalEvent = { event: 'output' } | { event: 'snapshot'; rows: number; cols: number };
 
 let profile: Settings;
 let activeTerminal: WorkspaceActive | null = null;
@@ -66,11 +72,12 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
     const fit = () => {
       const pane = element.current;
       const proposed = fitAddon.proposeDimensions();
-      if (!pane?.offsetWidth || !pane.offsetHeight || !proposed) return;
+      if (!pane?.offsetWidth || !pane.offsetHeight || !proposed) return false;
       const screen = term.element?.querySelector('.xterm-screen');
       const cell = screen && term.cols ? screen.getBoundingClientRect().width / term.cols : 0;
       const cols = cell ? Math.floor(pane.clientWidth / cell) : proposed.cols;
       if (cols !== term.cols || proposed.rows !== term.rows) term.resize(cols, proposed.rows);
+      return true;
     };
     // What a program in the terminal copies goes to the system clipboard: OSC 52.
     term.loadAddon(new ClipboardAddon());
@@ -106,113 +113,99 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
     let alive = true;
     let replaying = false;
     let ready = false;
-    let socket: WebSocket | undefined;
+    let socket: WebSocketStream | undefined;
+    let writer: WritableStreamDefaultWriter<string>;
     let attempt = 0;
-    let down = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let shown = element.current!.offsetWidth > 0;
-    let frame = 0;
-    let chunks: Uint8Array[] = [];
-    const flush = () => {
-      frame = 0;
-      if (!alive) { chunks = []; return; }
-      const joined = chunks.length === 1 ? chunks[0] : concat(chunks);
-      chunks = [];
-      term.write(joined);
-    };
-    // One write a frame, as the terminal VS Code draws: the agent hands over more frames than the screen needs.
-    const feed = (data: Uint8Array) => {
-      chunks.push(data);
-      if (!frame) frame = requestAnimationFrame(flush);
-    };
+    const output = terminalOutput(term);
     const send = (op: string, params: Record<string, unknown> = {}) => {
-      socket!.send(JSON.stringify({ op, session_id: sessionId, ...params }));
+      // A failed write also ends the read loop, which owns reconnection.
+      void writer.write(JSON.stringify({ op, session_id: sessionId, ...params })).catch(() => {});
     };
     const sendSize = () => {
       if (!ready || replaying) return;
       send('resize', { rows: term.rows, cols: term.cols });
     };
-    const reconnect = (error: Error) => {
-      if (!alive || retry !== undefined) return;
+    const reconnect = (reason: string) => {
+      if (!alive) return;
       ready = false;
       // The card is shown once, on the way down: a retry every few seconds would repeat it, and identical cards are
       // deduped anyway. The pane's own cue stays until a snapshot says the shell is back.
-      if (!down) {
-        down = true;
+      if (attempt === 0) {
         setReconnecting(true);
-        context.notify.error(`${error.message}，正在重连…`);
+        context.notify.error(`${reason}，正在重连…`);
       }
       retry = setTimeout(() => void connect(), Math.min(1000 * 2 ** attempt++, 5000));
     };
     // The app hands out another port when it reconnects, so every attempt asks for the address again.
     const connect = async () => {
-      retry = undefined;
-      if (!alive) return;
-      let url: string;
-      try { url = await context.ui.request<string>('address', workspaceId); }
-      catch (error) { reconnect(error as Error); return; }
-      if (!alive) return;
-      socket = new WebSocket(url);
-      // Chromium hands binary frames over as blobs unless it is told otherwise.
-      socket.binaryType = 'arraybuffer';
-      socket.onopen = () => { attempt = 0; send('attach'); };
-      const decoder = new TextDecoder();
-      socket.onmessage = ({ data }) => {
+      let reason = '终端连接已断开';
+      try {
+        const url = await context.ui.request<string>('address', workspaceId);
         if (!alive) return;
-        if (typeof data === 'string') {
-          const reply = JSON.parse(data);
-          if (reply.error) context.notify.error(reply.error);
-          return;
-        }
-        const bytes = new Uint8Array(data);
-        const length = new DataView(data).getUint32(0);
-        const event = JSON.parse(decoder.decode(bytes.subarray(4, 4 + length))) as { event: string; rows: number; cols: number };
-        const payload = bytes.subarray(4 + length);
-        if (event.event === 'snapshot') {
-          replaying = true;
+        socket = new WebSocketStream(url);
+        // The read loop below also sees the socket close, including failed handshakes.
+        void socket.closed.catch(() => {});
+        const { readable, writable } = await socket.opened;
+        if (!alive) return;
+        writer = writable.getWriter();
+        send('attach');
+        const reader = readable.getReader();
+        const decoder = new TextDecoder();
+        while (alive) {
+          const { value: data, done } = await reader.read();
+          if (done || !alive) break;
+          if (typeof data === 'string') {
+            const reply = JSON.parse(data);
+            if (reply.error) context.notify.error(reply.error);
+            continue;
+          }
+          const bytes = new Uint8Array(data);
+          const length = new DataView(data).getUint32(0);
+          const event = JSON.parse(decoder.decode(bytes.subarray(4, 4 + length))) as TerminalEvent;
+          const payload = bytes.subarray(4 + length);
+          if (event.event === 'output') {
+            const pending = output.feed(payload);
+            if (pending) await pending;
+            continue;
+          }
+          // The snapshot confirms attachment. Accept input while xterm catches up.
           ready = true;
-          down = false;
+          attempt = 0;
           setReconnecting(false);
-          chunks = [];
-          term.reset();
-          term.resize(event.cols, event.rows);
-          term.write(payload, () => {
-            if (!alive) return;
-            replaying = false;
-            if (!shown) return;
-            fit();
-            sendSize();
-          });
-          return;
+          replaying = true;
+          await output.replay(payload, event.cols, event.rows);
+          if (!alive) return;
+          const shown = fit();
+          replaying = false;
+          if (shown) sendSize();
         }
-        feed(payload);
-      };
-      socket.onclose = () => { if (alive) reconnect(new Error('终端连接已断开')); };
+      } catch (error) {
+        if (error instanceof Error && error.name !== 'WebSocketError') reason = error.message;
+      } finally {
+        output.clear();
+        replaying = false;
+        socket?.close();
+      }
+      reconnect(reason);
     };
     void connect();
     const input = term.onData((data) => {
-      if (!ready || replaying) return;
-      send('input', { data });
+      if (ready) send('input', { data });
     });
     const resize = term.onResize(sendSize);
     const observer = new ResizeObserver(() => { if (!replaying) fit(); });
     observer.observe(element.current!);
-    // A shell the bar does not have in front keeps its session attached and its buffer fed, so coming back only fits the grid again: no re-attach, no replay, no reset.
-    const shownObserver = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting === shown) return;
-      shown = entry.isIntersecting;
-    });
-    shownObserver.observe(element.current!);
     // A switch of theme reaches the grid that is already on screen: xterm keeps its colours in its own options, so
     // nothing here follows the --wc-* tokens the rest of the window reads.
     const offTheme = context.global.subscribe<Theme>('theme', (theme) => { currentTheme = theme; applyTheme(); });
     return () => {
       alive = false;
       clearTimeout(retry);
-      cancelAnimationFrame(frame);
+      output.clear();
       textarea.removeEventListener('focus', onFocus);
       textarea.removeEventListener('blur', onBlur);
-      input.dispose(); resize.dispose(); observer.disconnect(); shownObserver.disconnect(); offTheme();
+      input.dispose(); resize.dispose(); observer.disconnect(); offTheme();
       socket?.close(); term.dispose();
     };
   }, [context, workspaceId, sessionId]);
@@ -232,18 +225,14 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
     const front = view.sessions.find(item => item.sessionId === remembered) ?? view.sessions[0];
     return { sessions: view.sessions, front: front.sessionId };
   });
-  const [creating, setCreating] = useState(0);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const element = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     if (front) fronts.set(view.workspaceId, front);
-    else if (!creating) {
-      fronts.delete(view.workspaceId);
-      void context.window.publish('core:close-tab', { plugin: 'terminal', id: tabId, workspaceId: view.workspaceId } satisfies TabRecord);
-    }
-  }, [context, view.workspaceId, front, creating]);
+    else fronts.delete(view.workspaceId);
+  }, [view.workspaceId, front]);
 
   const pick = (sessionId: string) => setBar(current => ({ ...current, front: sessionId }));
   const step = (direction: number) => {
@@ -252,12 +241,10 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
   };
   const create = async () => {
     if (activeTerminal?.workspaceId !== view.workspaceId) { context.notify.warn(noTerminal); return; }
-    setCreating(count => count + 1);
     try {
       const next = await context.ui.request<TerminalView>('create', activeTerminal);
       setBar({ sessions: next.sessions, front: next.sessions.at(-1)!.sessionId });
     } catch (failure) { context.notify.error((failure as Error).message); }
-    finally { setCreating(count => count - 1); }
   };
   const kill = async (sessionId: string) => {
     try { await context.ui.request('kill', { workspaceId: view.workspaceId, sessionId }); }
@@ -305,14 +292,15 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
   // the keys of its own while it is open.
   useEffect(() => {
     const page = element.current?.closest<HTMLElement>('[data-plugin]');
-    if (!page || !front) return;
-    return bindKeys(page, [
+    if (!page) return;
+    const bindings = [{ keys: '<C-S-n>', run: () => { void create(); } }];
+    if (front) bindings.push(
       { keys: '<C-S-h>', run: () => step(-1) },
       { keys: '<C-S-l>', run: () => step(1) },
-      { keys: '<C-S-n>', run: () => void create() },
       { keys: '<C-S-w>', run: () => void kill(front) },
       { keys: '<C-S-r>', run: () => { setDraft(sessions.find((item) => item.sessionId === front)?.title ?? ''); setRenaming(front); } },
-    ], { fields: 'all', ignore: (event) => pressIn(event, '.terminal-rename') });
+    );
+    return bindKeys(page, bindings, { fields: 'all', ignore: (event) => pressIn(event, '.terminal-rename') });
   }, [sessions, front]);
 
   return <div className="terminal-view" ref={element}>
@@ -342,44 +330,57 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
   </div>;
 }
 
-function openView(context: UiContext, view: TerminalView) {
+const noTerminal = '请先打开一个工作区终端';
+
+export function open(context: UiContext) {
+  const initial = activeTerminal;
+  if (!initial) {
+    context.notify.warn(noTerminal);
+    return;
+  }
+  const { workspaceId } = initial;
   context.host.tabs({
-    id: tabId, title, tooltip: view.machine.name, workspaceId: view.workspaceId,
-    onClose: () => { void context.ui.request('close', view.workspaceId).catch(() => {}); },
+    id: 'terminal', title, workspaceId, tooltip: initial.machine.name,
     mount(container: HTMLElement) {
       container.classList.add('wangcai-terminal');
       container.style.fontFamily = profile.font.family;
       const root = createRoot(container);
+      let started = false;
+      let disposed = false;
       return {
-        // A tab redrawn because the app's list changed is not a selection, so this only redraws and leaves the focus alone.
-        onSelect: () => { root.render(<TerminalSessions context={context} view={view} />); },
-        dispose: () => root.unmount(),
+        // Core registers every tab up front. Read the workspace directory only when this one is first shown.
+        async onSelect() {
+          if (started) return;
+          started = true;
+          const workspace = activeTerminal?.workspaceId === workspaceId ? activeTerminal : initial;
+          try {
+            const view = await context.ui.request<TerminalView>('open', workspace);
+            if (!disposed) root.render(<TerminalSessions context={context} view={view} />);
+          } catch (error) {
+            started = false;
+            if (!disposed) context.notify.error((error as Error).message);
+          }
+        },
+        dispose() { disposed = true; root.unmount(); },
       };
     },
   });
 }
 
-const noTerminal = '请先打开一个工作区终端';
-
-export function open(context: UiContext, record?: TabRecord) {
-  // Older versions saved notification tabs with no shell to restore.
-  if (record?.id === 'message') return;
-  if (!record && !activeTerminal) {
-    context.notify.warn(noTerminal);
-    return;
-  }
-  const request = record
-    ? context.ui.request<TerminalView>('describe', record.workspaceId)
-    : context.ui.request<TerminalView>('open', activeTerminal);
-  void request
-    .then((view) => openView(context, view))
-    .catch((error: Error) => context.notify.error(error.message));
-}
-
-export function mount(_container: HTMLElement, context: UiContext) {
+export async function mount(_container: HTMLElement, context: UiContext) {
   profile = context.host.config;
-  const off = context.global.subscribe<WorkspaceActive | null>('workspace:active', (value) => { activeTerminal = value; });
-  const offTheme = context.global.subscribe<Theme>('theme', (theme) => { profile = { ...profile, theme }; });
+  context.global.subscribe<WorkspaceActive | null>('workspace:active', (value) => { activeTerminal = value; });
+  // Core removes a workspace's saved tab choice only when the workspace closes. Moving
+  // it to another window also triggers onClose, and unmounted tabs get no callback.
+  let workspaces = Object.keys(await window.wangcai.call('selected-tabs'));
+  context.global.subscribe<Record<string, string>>('selected-tabs', (selected) => {
+    for (const id of workspaces) {
+      if (Object.hasOwn(selected, id)) continue;
+      fronts.delete(id);
+      void context.ui.request('close', id).catch((error: Error) => context.notify.error(error.message));
+    }
+    workspaces = Object.keys(selected);
+  });
+  context.global.subscribe<Theme>('theme', (theme) => { profile = { ...profile, theme }; });
   void context.global.publish('workspace:query', null);
-  return () => { off(); offTheme(); };
 }

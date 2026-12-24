@@ -1,12 +1,11 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { until, withWindow } = require('@lengmoxxl/wangcai-testkit');
-const { lists, createWorkspace, openView, shown, frontPane } = require('./terminal-ui.cjs');
+const { until } = require('@lengmoxxl/wangcai-testkit');
+const { withWindow, createWorkspace, openView, shown, frontPane } = require('./terminal-ui.cjs');
 
-test('closing the last shell leaves the selected permanent tab alone', () => withWindow('terminal-switch', lists, async ({ page }) => {
+test('closing the last shell leaves the selected permanent tab alone', () => withWindow('terminal-switch', async ({ page }) => {
   await createWorkspace(page);
   await openView(page, '文件');
-  await page.locator('.sidebar-panel[data-plugin=files]:visible').waitFor();
   await openView(page, '终端');
   await page.locator(`${shown} .terminal-session-close`).evaluate(close => {
     close.click();
@@ -18,7 +17,7 @@ test('closing the last shell leaves the selected permanent tab alone', () => wit
   assert.equal(await tabs.first().getAttribute('aria-selected'), 'true');
 }));
 
-test('two simultaneous closes remove both shells and keep the remaining one selected', () => withWindow('terminal-closes', lists, async ({ page }) => {
+test('two simultaneous closes remove both shells and keep the remaining one selected', () => withWindow('terminal-closes', async ({ page }) => {
   await createWorkspace(page);
   await openView(page, '终端');
   const sessions = page.locator(`${shown} .terminal-session`);
@@ -31,7 +30,7 @@ test('two simultaneous closes remove both shells and keep the remaining one sele
   assert.equal(await sessions.locator('[aria-selected=true]').textContent(), 't1');
 }));
 
-test('selecting another shell while the front one closes leaves the keyboard in the chosen shell', () => withWindow('terminal-close-focus', lists, async ({ page }) => {
+test('selecting another shell while the front one closes leaves the keyboard in the chosen shell', () => withWindow('terminal-close-focus', async ({ page }) => {
   await createWorkspace(page);
   await openView(page, '终端');
   const sessions = page.locator(`${shown} .terminal-session`);

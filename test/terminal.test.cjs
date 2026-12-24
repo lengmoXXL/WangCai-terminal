@@ -1,12 +1,12 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { openMachine } = require('@lengmoxxl/sdk');
 const { Terminal } = require('@xterm/headless');
-const { until, wangcaiApp, withHome, withWindow } = require('@lengmoxxl/wangcai-testkit');
-const { lists, ACTIVE_TERMINAL, createWorkspace, openView, panel, shown, frontPane } = require('./terminal-ui.cjs');
+const { until, wangcaiApp } = require('@lengmoxxl/wangcai-testkit');
+const { withHome, withWindow, ACTIVE_TERMINAL, createWorkspace, openView, panel, shown, frontPane } = require('./terminal-ui.cjs');
 
 const windowTopic = (topic) => `\u001fwindow:${topic}`;
 
@@ -22,11 +22,19 @@ const tabs = (page) => page.getByRole('tablist', { name: '工作区', exact: tru
 const book = (home) => JSON.parse(readFileSync(join(home, '.local/share/wangcai/data/terminal/sessions.json'), 'utf8'));
 const newestSession = (home) => Object.values(book(home)).flatMap((tab) => tab.shells).at(-1).session;
 const binary = join(wangcaiApp(), 'wangcaicli/dist/debug/wangcai');
+// The SDK reads server.json from the test's home, where the app started its own node.
+const machine = home => openMachine({ type: 'local', binary, env: { HOME: home } });
+const waitForClosed = async (home, sessionId) => {
+  const node = await machine(home);
+  try {
+    await until(async () => (await node.pty.list()).every(item => item.id !== sessionId));
+  } finally { node.disconnect(); }
+};
 
 // The pane draws its rows on a canvas, which tells a test nothing, so its text is read off the stream the node sends
 // it and parsed into a terminal of the size the pane held at the attach.
 const watch = async (test, home, sessionId) => {
-  const node = await openMachine({ type: 'local', binary, env: { HOME: home } });
+  const node = await machine(home);
   // The rows are read off buffer.active, which xterm hands out only with the proposed API allowed.
   const terminal = new Terminal({ cols: 80, rows: 24, scrollback: 10_000, allowProposedApi: true });
   const pty = await node.pty.attach(sessionId);
@@ -41,7 +49,8 @@ const watch = async (test, home, sessionId) => {
   return {
     // What it printed, its rows run together the way a line the pane wrapped runs on into the next one.
     text: () => rows().join(''),
-    size: () => ({ cols: terminal.cols, rows: terminal.rows }),
+    // The pane can fit its grid after this observer received the initial 80×24 snapshot.
+    size: async () => (await node.pty.list()).find(session => session.id === sessionId),
   };
 };
 
@@ -54,10 +63,8 @@ const typeUntil = (page, scope, command, observed) => until(observed, {
   },
 });
 
-test('the terminal view opens its own shell in the sidebar, reattaches it and closes it with its workspace', { timeout: 180000 }, (test) => withHome('wangcai-terminal', lists, async ({ home, open }) => {
+test('the terminal view opens its own shell in the sidebar, reattaches it and closes it with its workspace', { timeout: 180000 }, (test) => withHome('wangcai-terminal', async ({ home, open }) => {
   const directory = join(home, '示例 project');
-  // The SDK reads server.json from the home it is told, which is this case's own node, not the one a dev run left.
-  const machine = () => openMachine({ type: 'local', binary, env: { HOME: home } });
   mkdirSync(directory);
 
   let { page, close } = await open();
@@ -69,20 +76,24 @@ test('the terminal view opens its own shell in the sidebar, reattaches it and cl
   const workspace = await page.evaluate(async () => (await window.wangcai.call('request', 'terminal-agent', 'config')).workspaces[0]);
   await typeUntil(page, ACTIVE_TERMINAL, `cd '${directory}'`, async () => (await tabs(page).filter({ hasText: '示例 project' }).count()) > 0);
 
+  await page.getByRole('tab', { name: '终端', exact: true }).waitFor();
+  const before = await machine(home);
+  try {
+    assert.deepEqual((await before.pty.list()).map(item => item.id), [workspace.sessionId], 'an unused sidebar tab starts no shell');
+  } finally { before.disconnect(); }
   await openView(page, '终端');
-  await page.locator(shown).waitFor();
   assert.equal(await page.locator(shown).getAttribute('aria-label'), '终端', 'the workspace\'s terminals share one tab');
   assert.deepEqual(await sessionNames(page), ['t1'], 'the first shell is the bar\'s first entry');
   const terminalSession = newestSession(home);
   assert.notEqual(terminalSession, workspace.sessionId, 'the view opens a shell of its own');
-  const named = await machine();
+  const named = await machine(home);
   const label = (await named.pty.list()).find((session) => session.id === terminalSession)?.label;
   named.disconnect();
-  assert.match(label, / - t1$/, 'the node knows the shell by its workspace and its number');
+  assert.equal(label, '示例 project - t1', 'the label uses the workspace name at first selection');
   const view = await watch(test, home, terminalSession);
   await typeUntil(page, shown, 'printf "TERM_PWD=%s\\n" "$PWD"', () => view.text().includes(`TERM_PWD=${directory}`));
   await close();
-  const node = await machine();
+  const node = await machine(home);
   await node.pty.close(terminalSession);
   node.disconnect();
   ({ page, close } = await open());
@@ -101,12 +112,7 @@ test('the terminal view opens its own shell in the sidebar, reattaches it and cl
   await page.locator('.workspace').first().waitFor({ state: 'detached' });
   await until(() => page.evaluate(async (workspaceId) => { try { await window.wangcai.call('request', 'terminal', 'describe', workspaceId); return false; } catch { return true; } }, workspace.id));
   await until(() => Object.keys(book(home)).length === 0);
-  await until(async () => {
-    const node = await machine();
-    const list = await node.pty.list();
-    node.disconnect();
-    return list.every((session) => session.id !== replacement);
-  });
+  await waitForClosed(home, replacement);
   assert.equal(await page.locator('.sidebar-tab').count(), 0, 'no workspace leaves no tabs');
   assert.equal(await page.locator('.sidebar-right').isVisible(), false, 'and hides the sidebar');
   await close();
@@ -118,11 +124,65 @@ test('the terminal view opens its own shell in the sidebar, reattaches it and cl
   assert.equal(await page.locator('.sidebar-tab').count(), 0);
 }));
 
-test('one tab holds every shell of the workspace, and the bar walks them', { timeout: 240000 }, (test) => withHome('wangcai-terminal-sessions', lists, async ({ home, open }) => {
+test('detaching a workspace and bringing it back keeps its sidebar shells', () => withHome('terminal-detach', async ({ home, open }) => {
+  const { page, desktop } = await open();
+  await createWorkspace(page);
+  await openView(page, '终端');
+  await page.locator(`${bar} .terminal-new`).click();
+  await until(async () => (await sessionNames(page)).length === 2);
+  const original = book(home);
+  const detach = async () => {
+    await tabs(page).first().click({ button: 'right' });
+    const [child] = await Promise.all([
+      desktop.waitForEvent('window'),
+      page.getByRole('menuitem', { name: '拆出窗口', exact: true }).click(),
+    ]);
+    await openView(child, '终端');
+    assert.deepEqual(await sessionNames(child), ['t1', 't2']);
+    assert.deepEqual(book(home), original);
+    return child;
+  };
+
+  const child = await detach();
+  await child.close();
+  await page.locator('.workspace:not([data-detached])').click();
+  await openView(page, '终端');
+  assert.deepEqual(await sessionNames(page), ['t1', 't2']);
+  assert.deepEqual(book(home), original);
+
+  await detach();
+  await tabs(page).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '关闭工作区', exact: true }).click();
+  await until(() => Object.keys(book(home)).length === 0, { timeout: 10000 });
+}));
+
+test('closing an unselected workspace after restart stops only its shells', () => withHome('terminal-background', async ({ home, open }) => {
   let { page, close } = await open();
   await createWorkspace(page);
   await openView(page, '终端');
-  await page.locator(shown).waitFor();
+  await createWorkspace(page);
+  await until(async () => await tabs(page).count() === 2);
+  await openView(page, '终端');
+  const original = book(home);
+  assert.equal(Object.keys(original).length, 2);
+  await close();
+
+  ({ page } = await open());
+  const background = page.locator('.workspace[aria-selected=false]');
+  const id = await background.getAttribute('data-workspace');
+  const session = original[id].shells[0].session;
+  await background.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '关闭工作区', exact: true }).click();
+  await until(() => !book(home)[id], { timeout: 5000 });
+  delete original[id];
+  assert.deepEqual(book(home), original);
+  await waitForClosed(home, session);
+}));
+
+test('one tab holds every shell of the workspace, and the bar walks them', { timeout: 240000 }, (test) => withHome('wangcai-terminal-sessions', async ({ home, open }) => {
+  let { page, close } = await open();
+  await createWorkspace(page);
+  await openView(page, '终端');
   const first = newestSession(home);
   const one = await watch(test, home, first);
   await typeUntil(page, frontPane, "printf 'FIRST_%s\\n' ok", () => one.text().includes('FIRST_ok'));
@@ -188,12 +248,7 @@ test('one tab holds every shell of the workspace, and the bar walks them', { tim
   await until(async () => (await sessionNames(page)).length === 1);
   assert.deepEqual(await sessionNames(page), ['t1']);
   assert.equal(await frontName(page), 't1', 'the bar falls back to the shell beside the one closed');
-  await until(async () => {
-    const node = await openMachine({ type: 'local', binary, env: { HOME: home } });
-    const list = await node.pty.list();
-    node.disconnect();
-    return list.every((session) => session.id !== second);
-  });
+  await waitForClosed(home, second);
 
   // Ctrl+Shift+N opens one, under the next number the workspace has not used.
   await page.keyboard.press('Control+Shift+N');
@@ -204,25 +259,26 @@ test('one tab holds every shell of the workspace, and the bar walks them', { tim
   await until(async () => (await sessionNames(page)).length === 1);
 
   // Closing the last shell leaves the permanent tab in place, with its workspace out of the book.
-  await page.locator(`${bar} .terminal-session-close`).click();
+  await page.keyboard.press('Control+Shift+W');
   await until(async () => (await sessionNames(page)).length === 0);
   await page.locator(shown).waitFor();
   await until(() => Object.keys(book(home)).length === 0);
+  await page.keyboard.press('Control+Shift+N');
+  assert.equal(await frontName(page), 't4');
 }));
 
-test('what a program in the terminal copies reaches the system clipboard', { timeout: 180000 }, () => withWindow('wangcai-terminal-clipboard', lists, async ({ page }) => {
+test('what a program in the terminal copies reaches the system clipboard', { timeout: 180000 }, () => withWindow('wangcai-terminal-clipboard', async ({ page }) => {
   const text = 'OSC52_COPY_ME';
   // What a program copies with: an OSC 52 sequence, which the shell prints for it here.
   const sequence = `\\033]52;c;${Buffer.from(text).toString('base64')}\\007`;
   await createWorkspace(page);
   await openView(page, '终端');
-  await page.locator(shown).waitFor();
   // The clipboard is the machine's, so it is told apart from what the same test copied before.
   await page.evaluate(() => navigator.clipboard.writeText('not copied yet'));
   await typeUntil(page, shown, `printf '${sequence}'`, async () => (await page.evaluate(() => navigator.clipboard.readText())) === text);
 }));
 
-test('clicking an OSC 8 file or directory link publishes onclick', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-osc8', lists, async ({ home, page }) => {
+test('clicking an OSC 8 file or directory link publishes onclick', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-osc8', async ({ home, page }) => {
   const file = join(home, `a; ${'x'.repeat(249)}.ts`);
   const literalFile = join(home, '示例 literal:42');
   const directory = join(home, 'folder');
@@ -235,7 +291,6 @@ test('clicking an OSC 8 file or directory link publishes onclick', { timeout: 18
   const directoryLink = `\\033]8;;${pathToFileURL(directory)}\\007D\\033]8;;\\007`;
   await createWorkspace(page);
   await openView(page, '终端');
-  await page.locator(shown).waitFor();
   const { machine } = await page.evaluate(async () => {
     const { active } = await window.wangcai.call('request', 'terminal-agent', 'config');
     return window.wangcai.call('request', 'terminal', 'describe', active);
@@ -247,7 +302,7 @@ test('clicking an OSC 8 file or directory link publishes onclick', { timeout: 18
   const view = await watch(test, home, newestSession(home));
   await typeUntil(page, shown, "clear; printf 'PLAIN\\n'", () => view.text().includes('PLAIN') && !view.text().includes('printf'));
   const screen = await page.locator(`${panel} .xterm-screen`).boundingBox();
-  const { cols, rows } = view.size();
+  const { cols, rows } = await view.size();
   const x = (col) => screen.x + (col + 0.5) * screen.width / cols;
   const y = screen.y + screen.height / rows / 2;
   const pointer = page.locator(`${frontPane} .xterm-cursor-pointer`);
@@ -278,19 +333,18 @@ test('clicking an OSC 8 file or directory link publishes onclick', { timeout: 18
   assert.deepEqual(folder, { type: 'directory', machine, path: directory });
 }));
 
-test('scrolling refreshes the OSC 8 link under a stationary pointer', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-osc8-scroll', lists, async ({ home, page }) => {
+test('scrolling refreshes the OSC 8 link under a stationary pointer', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-osc8-scroll', async ({ home, page }) => {
   const file = join(home, 'file.ts');
   writeFileSync(file, '');
   await createWorkspace(page);
   await openView(page, '终端');
-  await page.locator(shown).waitFor();
   await page.evaluate((topic) => window.wangcai.subscribe(topic, (file) => { window.clicked = file; }), windowTopic('onclick'));
   const view = await watch(test, home, newestSession(home));
   const target = `\\033]8;;${pathToFileURL(file)}:`;
   await typeUntil(page, shown, `clear; for ((n=1;n<=230;n++)); do printf '%b%d\\007LINK\\033]8;;\\007 %d\\n' '${target}' "$n" "$n"; done`, () => view.text().includes('LINK 230'));
 
   const screen = await page.locator(`${frontPane} .xterm-screen`).boundingBox();
-  const { cols, rows } = view.size();
+  const { cols, rows } = await view.size();
   await page.mouse.move(screen.x + screen.width / cols * 1.5, screen.y + screen.height / rows * 2.5);
   await page.locator(`${frontPane} .xterm-cursor-pointer`).waitFor();
   const viewport = page.locator(`${frontPane} .xterm-viewport`);
@@ -307,21 +361,42 @@ test('scrolling refreshes the OSC 8 link under a stationary pointer', { timeout:
   assert.ok(line < 230 - rows, 'the click uses a link from the earlier viewport');
 }));
 
-test('a pane attaches again when the socket to the node drops', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-socket', lists, async ({ home, page }) => {
+test('the sidebar switches tabs and delivers Ctrl+C while a shell floods the pane', { timeout: 60000 }, () => withWindow('terminal-flood', async ({ home, page, errors }) => {
+  await createWorkspace(page);
+  await openView(page, '终端');
+  await typeUntil(page, frontPane, 'touch ready', () => existsSync(join(home, 'ready')));
+  // Bound the producer even if the interrupt fails. The shell creates a marker only on normal completion.
+  await page.keyboard.type('yes flood | head -c 33554432 && touch finished');
+  await page.keyboard.press('Enter');
+  const viewport = page.locator(`${frontPane} .xterm-viewport`);
+  await until(() => viewport.evaluate(element => element.scrollHeight > element.clientHeight * 2));
+  await openView(page, '文件');
+  await openView(page, '终端');
+  await page.keyboard.press('Control+c');
+  await page.keyboard.type('touch resumed');
+  await page.keyboard.press('Enter');
+  await until(() => existsSync(join(home, 'resumed')), { timeout: 10000 });
+  assert.equal(existsSync(join(home, 'finished')), false);
+  assert.deepEqual(errors, []);
+}));
+
+test('a pane takes Ctrl+C as soon as the reconnecting cue disappears', { timeout: 60000 }, () => withWindow('wangcai-terminal-socket', async ({ home, page }) => {
   await createWorkspace(page);
   // A slept laptop or a dropped tunnel takes the pane's own socket with it, so the test holds the
   // sockets the pane opens and closes the one it is reading from.
   await page.evaluate(() => {
-    const Native = window.WebSocket;
+    const Native = window.WebSocketStream;
     window.__sockets = [];
-    window.WebSocket = class extends Native {
+    window.WebSocketStream = class extends Native {
       constructor(url) { super(url); window.__sockets.push(this); }
     };
   });
   await openView(page, '终端');
-  await page.locator(shown).waitFor();
-  const view = await watch(test, home, newestSession(home));
-  await typeUntil(page, shown, "printf 'BEFORE_DROP_%s\\n' ok", () => view.text().includes('BEFORE_DROP_ok'));
+  await typeUntil(page, frontPane, 'touch ready', () => existsSync(join(home, 'ready')));
+  // Fill scrollback so the new connection has to replay a large snapshot.
+  await page.keyboard.type("printf '%060d\\n' {1..11000}; touch sleeping; sleep 30");
+  await page.keyboard.press('Enter');
+  await until(() => existsSync(join(home, 'sleeping')));
   assert.equal(await page.evaluate(() => window.__sockets.length), 1, 'the pane reads from a socket of its own');
   await page.evaluate(() => window.__sockets.at(-1).close());
   const drop = page.locator('.notification.error');
@@ -332,13 +407,16 @@ test('a pane attaches again when the socket to the node drops', { timeout: 18000
   await cue.waitFor();
   assert.equal(await cue.textContent(), '正在重连…', 'the pane says it is reconnecting beyond the card');
   assert.equal(await page.locator(`${frontPane} .xterm-screen`).count(), 1, 'the grid it already drew stays on screen');
-  await until(() => page.evaluate(() => window.__sockets.length === 2));
-  await typeUntil(page, shown, "printf 'AFTER_DROP_%s\\n' ok", () => view.text().includes('AFTER_DROP_ok'));
-  await cue.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => !document.querySelector('.terminal-reconnecting'));
+  await page.keyboard.press('Control+c');
+  await page.keyboard.type('touch resumed');
+  await page.keyboard.press('Enter');
+  await until(() => existsSync(join(home, 'resumed')), { timeout: 5000 });
+  assert.equal(await page.evaluate(() => window.__sockets.length), 2);
   assert.match(readFileSync(join(home, '.local/share/wangcai/logs/terminal.log'), 'utf8'), /终端连接已断开，正在重连…/, 'the drop is written to the plugin log');
 }));
 
-test('a key that shows the view puts the keys in its terminal', { timeout: 180000 }, (test) => withHome('wangcai-terminal-keys', lists, async ({ home, open }) => {
+test('a key that shows the view puts the keys in its terminal', { timeout: 180000 }, (test) => withHome('wangcai-terminal-keys', async ({ home, open }) => {
   const { page } = await open();
   const away = () => page.evaluate(() => document.activeElement instanceof HTMLElement && document.activeElement.blur());
   const showView = async () => {
@@ -365,7 +443,7 @@ test('a key that shows the view puts the keys in its terminal', { timeout: 18000
   await type("printf 'SHOWN_%s\\n' ok", 'SHOWN_ok');
 }));
 
-test('Ctrl+Shift+Q leaves the terminal', { timeout: 180000 }, () => withHome('wangcai-terminal-leave', lists, async ({ open }) => {
+test('Ctrl+Shift+Q leaves the terminal', { timeout: 180000 }, () => withHome('wangcai-terminal-leave', async ({ open }) => {
   const { page } = await open();
   await createWorkspace(page);
   await openView(page, '终端');

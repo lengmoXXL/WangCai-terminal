@@ -1,27 +1,33 @@
 // What a case does to the window's own chrome, and the selectors for this plugin's panes: shared by every case here so
 // opening a workspace or a view has one implementation.
+const { writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const testkit = require('@lengmoxxl/wangcai-testkit');
 
 /** The plugins these cases drive. */
 const lists = { workspaces: [{ id: 'terminal-agent', config: { gpuAcceleration: false } }], tabs: ['files', 'terminal'] };
 
-// The menu that makes a workspace is the space under the rows: the rows have to end above the list's bottom edge, so the
-// click lands on the list rather than on a row.
-const openWorkspaceMenu = async (page) => {
-  const list = page.locator('.workspaces');
-  const box = await list.boundingBox();
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height - 4, { button: 'right' });
-};
+const withHome = (prefix, body) => testkit.withHome(prefix, lists, (app) => {
+  // The testkit installs Core. Mark it current so firstWindow() never returns the temporary upgrade window.
+  const { version } = require(join(testkit.wangcaiApp(), 'desktop/package.json'));
+  writeFileSync(join(app.home, '.local/share/wangcai/app-version'), version);
+  return body(app);
+});
 
-/** The terminal of the workspace in front: the app's own pane, not a plugin's panel. */
-const ACTIVE_TERMINAL = '.terminal-pane.active';
-const activeTerminal = (page) => page.locator(ACTIVE_TERMINAL);
+const withWindow = (prefix, body) => withHome(prefix, async ({ home, open }) => {
+  const { page } = await open();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+  return body({ home, page, errors });
+});
 
-/** Waits until the terminal in front draws that text, which it does once the shell has written it. */
-const terminalShows = (page, text) => activeTerminal(page).locator('.xterm-screen').filter({ hasText: text }).waitFor();
+const { ACTIVE_TERMINAL, terminalShows } = testkit;
 
-/** Opens a local workspace, and waits for the shell its pane draws a moment after the workspace appears. */
 const createWorkspace = async (page) => {
-  await openWorkspaceMenu(page);
+  // The current Core opens the menu on empty space below the workspace rows.
+  const box = await page.locator('.workspaces').boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height - 4, { button: 'right' });
   await page.locator('#workspace-row-menu').getByRole('menuitem', { name: '新建 本机', exact: true }).click();
   await terminalShows(page, /\S/);
 };
@@ -29,6 +35,8 @@ const createWorkspace = async (page) => {
 /** Opens a view in the sidebar; the permanent tab is drawn once a workspace is in front. */
 const openView = async (page, name) => {
   await page.getByRole('tablist', { name: '侧栏标签页' }).getByRole('tab', { name, exact: true }).click();
+  const view = page.getByRole('tabpanel', { name, exact: true });
+  await (name === '终端' ? view.locator('.terminal-view') : view).waitFor();
 };
 
 // Every panel of this plugin, hidden ones included, and that panel as the window shows it.
@@ -37,4 +45,4 @@ const shown = `${panel}:visible`;
 /** The pane of the shell the sidebar tab has in front. */
 const frontPane = `${shown} .terminal-pane:not([hidden])`;
 
-module.exports = { lists, ACTIVE_TERMINAL, createWorkspace, openView, panel, shown, frontPane };
+module.exports = { withHome, withWindow, ACTIVE_TERMINAL, createWorkspace, openView, panel, shown, frontPane };
