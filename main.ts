@@ -46,17 +46,21 @@ export async function activate(context: MainContext) {
   const handlers: (() => void)[] = [];
   const key = (machine: Machine) => machine.host ?? machine.id;
 
-  function connection(machine: Machine) {
+  function connected(machine: Machine) {
     lifetime.signal.throwIfAborted();
-    const id = key(machine);
-    const existing = connections.get(id);
+    return connections.get(key(machine));
+  }
+
+  function connection(machine: Machine) {
+    const existing = connected(machine);
     if (existing) return existing;
-    const connected = context.connect(machine, lifetime.signal).catch((error: unknown) => {
+    const id = key(machine);
+    const pending = context.connect(machine, lifetime.signal).catch((error: unknown) => {
       connections.delete(id);
       throw error;
     });
-    connections.set(id, connected);
-    return connected;
+    connections.set(id, pending);
+    return pending;
   }
 
   function inWorkspace<T>(workspaceId: string, operation: () => T | Promise<T>) {
@@ -82,14 +86,23 @@ export async function activate(context: MainContext) {
     return cwd === await home ? '~' : basename(cwd) || '/';
   }
 
+  const closeShell = (node: MachineConnection, session: string) =>
+    node.pty.close(session).catch(() => { /* the session is gone either way */ });
+
   async function startShell(node: MachineConnection, tab: TerminalTab, title: string, cwd: string) {
     lifetime.signal.throwIfAborted();
     const session = await node.pty.create(initialSize, { cwd, label: `${tab.name} - ${title}` });
     if (lifetime.signal.aborted) {
-      await node.pty.close(session.id).catch(() => {});
+      await closeShell(node, session.id);
       lifetime.signal.throwIfAborted();
     }
     return session.id;
+  }
+
+  function tabOf(workspaceId: string) {
+    const tab = terminals.value[workspaceId];
+    if (!tab) throw new Error('这个终端已经找不到了');
+    return tab;
   }
 
   // The tab as the window draws it: every shell of the workspace, named and placed.
@@ -113,12 +126,6 @@ export async function activate(context: MainContext) {
         location: await location(tab.machine, node, await node.pty.cwd(shell.session)),
       }))),
     };
-  }
-
-  function tabOf(workspaceId: string) {
-    const tab = terminals.value[workspaceId];
-    if (!tab) throw new Error('这个终端已经找不到了');
-    return tab;
   }
 
   function nextTitle(workspaceId: string) {
@@ -151,8 +158,8 @@ export async function activate(context: MainContext) {
   })));
   handlers.push(context.ui.handle('describe', (workspaceId: string) => inWorkspace(workspaceId, () => view(workspaceId))));
   handlers.push(context.ui.handle('address', async (workspaceId: string) => {
-    const node = await connections.get(key(tabOf(workspaceId).machine));
-    if (!node) throw new Error('Machine is not connected');
+    const node = await connected(tabOf(workspaceId).machine);
+    if (!node) throw new Error('机器未连接');
     return `ws://localhost:${node.port}`;
   }));
   handlers.push(context.ui.handle('click', async ({ workspaceId, uri }: { workspaceId: string; uri: string }) => {
@@ -204,7 +211,7 @@ export async function activate(context: MainContext) {
     tab.shells.splice(index, 1);
     if (!tab.shells.length) delete terminals.value[workspaceId];
     terminals.save();
-    try { await (await connection(tab.machine)).pty.close(sessionId); } catch { /* the session is gone either way */ }
+    try { await closeShell(await connection(tab.machine), sessionId); } catch { /* the connection is gone too */ }
   })));
   handlers.push(context.ui.handle('close', (workspaceId: string) => inWorkspace(workspaceId, async () => {
     const tab = terminals.value[workspaceId];
@@ -212,7 +219,7 @@ export async function activate(context: MainContext) {
     delete terminals.value[workspaceId];
     terminals.save();
     const node = await connection(tab.machine);
-    await Promise.all(tab.shells.map((shell) => node.pty.close(shell.session).catch(() => { /* the session is gone either way */ })));
+    await Promise.all(tab.shells.map((shell) => closeShell(node, shell.session)));
   })));
 
   return async () => {

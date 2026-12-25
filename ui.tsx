@@ -15,6 +15,7 @@ import '@xterm/xterm/css/xterm.css';
 import './style.css';
 
 export const title = '终端';
+const noTerminal = '请先打开一个工作区终端';
 
 declare global { interface Window { wangcai: PluginBridge } }
 
@@ -46,7 +47,7 @@ const inactiveCursor = (theme: Theme) => {
   const [r, g, b] = context.getImageData(0, 0, 1, 1).data;
   return `rgb(${r}, ${g}, ${b})`;
 };
-const xtermTheme = (theme: Theme, focused = true) => ({
+const xtermTheme = (theme: Theme, focused: boolean) => ({
   ...theme,
   selectionBackground: theme.selection,
   ...(!focused && { cursor: inactiveCursor(theme), cursorAccent: theme.foreground }),
@@ -330,8 +331,6 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
   </div>;
 }
 
-const noTerminal = '请先打开一个工作区终端';
-
 export function open(context: UiContext) {
   const initial = activeTerminal;
   if (!initial) {
@@ -348,7 +347,7 @@ export function open(context: UiContext) {
       let started = false;
       let disposed = false;
       return {
-        // Core registers every tab up front. Read the workspace directory only when this one is first shown.
+        // Core registers every tab up front. Open or restore the workspace's shells only when this one is first shown.
         async onSelect() {
           if (started) return;
           started = true;
