@@ -44,17 +44,12 @@ export async function activate(context: MainContext) {
   const operations = new Map<string, Promise<unknown>>();
   const homes = new Map<string, Promise<string>>();
   const handlers: (() => void)[] = [];
-  const key = (machine: Machine) => machine.host ?? machine.id;
-
-  function connected(machine: Machine) {
-    lifetime.signal.throwIfAborted();
-    return connections.get(key(machine));
-  }
 
   function connection(machine: Machine) {
-    const existing = connected(machine);
+    lifetime.signal.throwIfAborted();
+    const id = `${machine.id}|${machine.host ?? ''}`;
+    const existing = connections.get(id);
     if (existing) return existing;
-    const id = key(machine);
     const pending = context.connect(machine, lifetime.signal).catch((error: unknown) => {
       connections.delete(id);
       throw error;
@@ -75,7 +70,7 @@ export async function activate(context: MainContext) {
   }
 
   async function location(machine: Machine, node: MachineConnection, cwd: string) {
-    const id = key(machine);
+    const id = `${machine.id}|${machine.host ?? ''}`;
     let home = homes.get(id);
     if (!home) {
       home = node.subprocess.exec('/bin/sh', ['-c', 'printf %s "$HOME"'], { cwd: '/' })
@@ -86,14 +81,11 @@ export async function activate(context: MainContext) {
     return cwd === await home ? '~' : basename(cwd) || '/';
   }
 
-  const closeShell = (node: MachineConnection, session: string) =>
-    node.pty.close(session).catch(() => { /* the session is gone either way */ });
-
   async function startShell(node: MachineConnection, tab: TerminalTab, title: string, cwd: string) {
     lifetime.signal.throwIfAborted();
     const session = await node.pty.create(initialSize, { cwd, label: `${tab.name} - ${title}` });
     if (lifetime.signal.aborted) {
-      await closeShell(node, session.id);
+      await node.pty.close(session.id).catch(() => {});
       lifetime.signal.throwIfAborted();
     }
     return session.id;
@@ -158,7 +150,9 @@ export async function activate(context: MainContext) {
   })));
   handlers.push(context.ui.handle('describe', (workspaceId: string) => inWorkspace(workspaceId, () => view(workspaceId))));
   handlers.push(context.ui.handle('address', async (workspaceId: string) => {
-    const node = await connected(tabOf(workspaceId).machine);
+    lifetime.signal.throwIfAborted();
+    const { machine } = tabOf(workspaceId);
+    const node = await connections.get(`${machine.id}|${machine.host ?? ''}`);
     if (!node) throw new Error('机器未连接');
     return `ws://localhost:${node.port}`;
   }));
@@ -211,7 +205,7 @@ export async function activate(context: MainContext) {
     tab.shells.splice(index, 1);
     if (!tab.shells.length) delete terminals.value[workspaceId];
     terminals.save();
-    try { await closeShell(await connection(tab.machine), sessionId); } catch { /* the connection is gone too */ }
+    try { await (await connection(tab.machine)).pty.close(sessionId); } catch { /* the connection is gone too */ }
   })));
   handlers.push(context.ui.handle('close', (workspaceId: string) => inWorkspace(workspaceId, async () => {
     const tab = terminals.value[workspaceId];
@@ -219,7 +213,7 @@ export async function activate(context: MainContext) {
     delete terminals.value[workspaceId];
     terminals.save();
     const node = await connection(tab.machine);
-    await Promise.all(tab.shells.map((shell) => closeShell(node, shell.session)));
+    await Promise.all(tab.shells.map((shell) => node.pty.close(shell.session).catch(() => {})));
   })));
 
   return async () => {

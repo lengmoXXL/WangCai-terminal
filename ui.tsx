@@ -368,18 +368,23 @@ export function open(context: UiContext) {
 
 export async function mount(_container: HTMLElement, context: UiContext) {
   profile = context.host.config;
-  context.global.subscribe<WorkspaceActive | null>('workspace:active', (value) => { activeTerminal = value; });
+  const offActive = context.global.subscribe<WorkspaceActive | null>('workspace:active', (value) => { activeTerminal = value; });
   // Core removes a workspace's saved tab choice only when the workspace closes. Moving
   // it to another window also triggers onClose, and unmounted tabs get no callback.
-  let workspaces = Object.keys(await window.wangcai.call('selected-tabs'));
-  context.global.subscribe<Record<string, string>>('selected-tabs', (selected) => {
-    for (const id of workspaces) {
-      if (Object.hasOwn(selected, id)) continue;
-      fronts.delete(id);
-      void context.ui.request('close', id).catch((error: Error) => context.notify.error(error.message));
+  let workspaces: string[] | undefined;
+  const offSelected = context.global.subscribe<Record<string, string>>('selected-tabs', (selected) => {
+    if (workspaces !== undefined) {
+      for (const id of workspaces) {
+        if (Object.hasOwn(selected, id)) continue;
+        fronts.delete(id);
+        void context.ui.request('close', id).catch((error: Error) => context.notify.error(error.message));
+      }
     }
     workspaces = Object.keys(selected);
   });
-  context.global.subscribe<Theme>('theme', (theme) => { profile = { ...profile, theme }; });
+  const offTheme = context.global.subscribe<Theme>('theme', (theme) => { profile = { ...profile, theme }; });
+  const selected = await window.wangcai.call('selected-tabs') as Record<string, string>;
+  if (workspaces === undefined) workspaces = Object.keys(selected);
   void context.global.publish('workspace:query', null);
+  return () => { offActive(); offSelected(); offTheme(); };
 }
