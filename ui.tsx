@@ -385,6 +385,7 @@ export async function mount(_container: HTMLElement, context: UiContext) {
   const offTheme = context.global.subscribe<Theme>('theme', (theme) => { profile = { ...profile, theme }; });
   const selected = await window.wangcai.call('selected-tabs') as Record<string, string>;
   if (workspaces === undefined) workspaces = Object.keys(selected);
-  void context.global.publish('workspace:query', null);
+  void context.global.publish('workspace:query', null)
+    .catch((error: Error) => context.notify.error(error.message));
   return () => { offActive(); offSelected(); offTheme(); };
 }

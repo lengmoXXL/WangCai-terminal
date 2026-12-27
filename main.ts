@@ -59,7 +59,9 @@ export async function activate(context: MainContext) {
   }
 
   function inWorkspace<T>(workspaceId: string, operation: () => T | Promise<T>) {
-    const result = (operations.get(workspaceId) ?? Promise.resolve()).catch(() => {}).then(() => {
+    const result = (operations.get(workspaceId) ?? Promise.resolve()).catch(() => {
+      // The prior operation's caller already received its rejection; this queued one still runs.
+    }).then(() => {
       lifetime.signal.throwIfAborted();
       return operation();
     });
@@ -75,7 +77,10 @@ export async function activate(context: MainContext) {
     if (!home) {
       home = node.subprocess.exec('/bin/sh', ['-c', 'printf %s "$HOME"'], { cwd: '/' })
         .then((result) => result.code === 0 ? Buffer.from(result.stdout).toString().trim() : '')
-        .catch(() => '');
+        .catch(() => {
+          // Without the node's HOME the location falls back to the directory's basename.
+          return '';
+        });
       homes.set(id, home);
     }
     return cwd === await home ? '~' : basename(cwd) || '/';
@@ -85,7 +90,9 @@ export async function activate(context: MainContext) {
     lifetime.signal.throwIfAborted();
     const session = await node.pty.create(initialSize, { cwd, label: `${tab.name} - ${title}` });
     if (lifetime.signal.aborted) {
-      await node.pty.close(session.id).catch(() => {});
+      await node.pty.close(session.id).catch(() => {
+        // Closing an unclaimed shell is best-effort; the abort below still reports why creation failed.
+      });
       lifetime.signal.throwIfAborted();
     }
     return session.id;
@@ -120,20 +127,16 @@ export async function activate(context: MainContext) {
     };
   }
 
-  function nextTitle(workspaceId: string) {
-    const number = (numbers.value[workspaceId] ?? 0) + 1;
-    numbers.value[workspaceId] = number;
-    numbers.save();
-    return `t${number}`;
-  }
-
   // A shell opened where the workspace's own terminal sits, added to the tab that workspace keeps.
   async function add(active: WorkspaceActive) {
     const tab = terminals.value[active.workspaceId] ?? { machine: active.machine, name: active.name, shells: [] };
     const cwd = await context.request<string>(workspaceAlias, 'cwd', { workspaceId: active.workspaceId });
     const node = await connection(tab.machine);
     lifetime.signal.throwIfAborted();
-    const title = nextTitle(active.workspaceId);
+    const number = (numbers.value[active.workspaceId] ?? 0) + 1;
+    numbers.value[active.workspaceId] = number;
+    numbers.save();
+    const title = `t${number}`;
     const session = await startShell(node, tab, title, cwd);
     tab.shells.push({ session, title, cwd });
     terminals.value[active.workspaceId] = tab;
@@ -161,7 +164,10 @@ export async function activate(context: MainContext) {
     if (url?.protocol !== 'file:') return;
     let path: string;
     try { path = decodeURIComponent(url.pathname); }
-    catch { return; }
+    catch {
+      // A malformed percent-encoded path cannot name a file to open.
+      return;
+    }
     if (path.includes('\0')) return;
     const { machine } = tabOf(workspaceId);
     const node = await connection(machine);
@@ -213,13 +219,16 @@ export async function activate(context: MainContext) {
     delete terminals.value[workspaceId];
     terminals.save();
     const node = await connection(tab.machine);
-    await Promise.all(tab.shells.map((shell) => node.pty.close(shell.session).catch(() => {})));
+    await Promise.all(tab.shells.map((shell) => node.pty.close(shell.session).catch(() => {
+      // The shell or its connection may already be gone; the workspace itself still closes.
+    })));
   })));
 
   return async () => {
     for (const remove of handlers) remove();
     lifetime.abort();
-    // A create already sent to the machine needs the connection to close its unclaimed shell.
+    // A create already sent to the machine needs the connection to close its unclaimed shell. Shutdown is best-effort:
+    // operation failures already reached their callers, and disconnecting a dead connection needs no report.
     await Promise.allSettled(operations.values());
     await Promise.allSettled([...connections.values()].map(async pending => (await pending).disconnect()));
     connections.clear();
