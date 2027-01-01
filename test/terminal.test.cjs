@@ -330,7 +330,27 @@ test('clicking an OSC 8 file or directory link publishes onclick', { timeout: 18
   await until(async () => (await clicks()).length === 3);
   const [, literal, folder] = await clicks();
   assert.deepEqual(literal, { type: 'file', machine, path: literalFile });
-  assert.deepEqual(folder, { type: 'directory', machine, path: directory });
+  assert.deepEqual(folder, { type: 'file', machine, path: directory });
+}));
+
+test('an exec click opens the terminal and fills a command without running it', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-exec', async ({ home, page }) => {
+  await createWorkspace(page);
+  const workspaceId = await page.evaluate(async () => (await window.wangcai.call('request', 'terminal-agent', 'config')).active);
+  const machine = { id: 'local', name: '本机' };
+  const publish = (uri) => page.evaluate((payload) => window.wangcai.call('publish', 'onclick', payload, 'window'), {
+    type: 'exec', uri, machine, workspaceId, cwd: home,
+  });
+
+  await publish('exec://touch%20inserted-marker');
+  await page.locator(shown).waitFor();
+  await until(async () => (await sessionNames(page)).length === 1);
+  assert.deepEqual(await sessionNames(page), ['t1'], 'the link opens the terminal and its first shell');
+  const view = await watch(test, home, newestSession(home));
+  await until(() => view.text().includes('touch inserted-marker'));
+  assert.equal(existsSync(join(home, 'inserted-marker')), false, 'the default only fills the prompt');
+  await page.locator(`${frontPane} .xterm-helper-textarea`).click();
+  await page.keyboard.press('Enter');
+  await until(() => existsSync(join(home, 'inserted-marker')));
 }));
 
 test('scrolling refreshes the OSC 8 link under a stationary pointer', { timeout: 180000 }, (test) => withWindow('wangcai-terminal-osc8-scroll', async ({ home, page }) => {

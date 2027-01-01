@@ -10,7 +10,7 @@ import type { UiContext } from '@lengmoxxl/sdk/channel';
 import { bindKeys, pressIn } from '@lengmoxxl/sdk/keys';
 import { registerFileLinks } from './file-links';
 import { terminalOutput } from './output';
-import type { Settings, TerminalView } from './shared';
+import type { Settings, TerminalView, UriClick } from './shared';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 
@@ -219,6 +219,7 @@ function TerminalPane({ context, workspaceId, sessionId, active }: { context: Ui
 
 // The shell a workspace's tab last had in front, so a tab drawn again comes back to the same one.
 const fronts = new Map<string, string>();
+const viewListeners = new Map<string, (view: TerminalView, sessionId?: string) => void>();
 
 function TerminalSessions({ context, view }: { context: UiContext; view: TerminalView }) {
   const [{ sessions, front }, setBar] = useState(() => {
@@ -234,6 +235,20 @@ function TerminalSessions({ context, view }: { context: UiContext; view: Termina
     if (front) fronts.set(view.workspaceId, front);
     else fronts.delete(view.workspaceId);
   }, [view.workspaceId, front]);
+  useEffect(() => {
+    const listener = (next: TerminalView, sessionId?: string) => {
+      setBar((current) => {
+        const keep = current.sessions.some((item) => item.sessionId === current.front)
+          && next.sessions.some((item) => item.sessionId === current.front);
+        const front = sessionId && next.sessions.some((item) => item.sessionId === sessionId) ? sessionId
+          : keep ? current.front
+          : next.sessions[0]?.sessionId ?? '';
+        return { sessions: next.sessions, front };
+      });
+    };
+    viewListeners.set(view.workspaceId, listener);
+    return () => { if (viewListeners.get(view.workspaceId) === listener) viewListeners.delete(view.workspaceId); };
+  }, [view.workspaceId]);
 
   const pick = (sessionId: string) => setBar(current => ({ ...current, front: sessionId }));
   const step = (direction: number) => {
@@ -387,5 +402,31 @@ export async function mount(_container: HTMLElement, context: UiContext) {
   if (workspaces === undefined) workspaces = Object.keys(selected);
   void context.global.publish('workspace:query', null)
     .catch((error: Error) => context.notify.error(error.message));
-  return () => { offActive(); offSelected(); offTheme(); };
+  // A content link with an `exec://` command opens this view and fills the shell prompt. Links of other schemes
+  // belong to other plugins.
+  const offClick = context.window.subscribe<UriClick | { type?: string }>('onclick', (click) => {
+    if (click.type !== 'exec') return;
+    const link = click as UriClick;
+    let command: string;
+    try {
+      command = decodeURIComponent(link.uri.slice('exec://'.length));
+    } catch {
+      context.notify.error('命令编码无效');
+      return;
+    }
+    if (!command.trim()) {
+      context.notify.error('命令为空');
+      return;
+    }
+    const workspaceId = link.workspaceId || activeTerminal?.workspaceId;
+    if (!workspaceId) return;
+    const name = activeTerminal?.workspaceId === workspaceId ? activeTerminal.name : undefined;
+    void context.ui.request<{ view: TerminalView; sessionId: string }>('exec', {
+      workspaceId, name, machine: link.machine, cwd: link.cwd ?? '', command, sessionId: fronts.get(workspaceId),
+    }).then((result) => {
+      viewListeners.get(workspaceId)?.(result.view, result.sessionId);
+      return context.window.publish('core:show-view', { plugin: 'terminal' });
+    }).catch((error: Error) => context.notify.error(error.message));
+  });
+  return () => { offActive(); offSelected(); offTheme(); offClick(); };
 }

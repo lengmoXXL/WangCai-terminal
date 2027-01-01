@@ -10,3 +10,21 @@ export type Settings = Profile & { font: Font };
 export interface TerminalSession { sessionId: string; title: string; location: string }
 // The one tab a workspace's terminals share, and every shell it holds, in the order the bar draws them.
 export interface TerminalView { machine: Machine; workspaceId: string; sessions: TerminalSession[] }
+// A content link click published on the window `onclick` bus; its type is the link's scheme.
+export interface UriClick {
+  type: 'exec';
+  uri: string;
+  machine: Machine;
+  workspaceId?: string;
+  cwd?: string;
+}
+
+// What the terminal asks its main to do for an `exec://` link.
+export interface ExecCommand {
+  workspaceId: string;
+  name?: string;
+  machine: Machine;
+  cwd: string;
+  command: string;
+  sessionId?: string;
+}

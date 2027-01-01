@@ -2,7 +2,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { workspaceAlias, type FileClick, type MachineConnection, type WorkspaceActive } from '@lengmoxxl/sdk';
 import type { MainContext } from '@lengmoxxl/sdk/channel';
-import type { Machine, TerminalView } from './shared';
+import type { ExecCommand, Machine, TerminalView } from './shared';
 
 export const keys = { '<leader>t': { global: true, insert: true, desc: '打开终端视图', event: 'core:show-view', data: { plugin: 'terminal' } } };
 
@@ -127,20 +127,34 @@ export async function activate(context: MainContext) {
     };
   }
 
-  // A shell opened where the workspace's own terminal sits, added to the tab that workspace keeps.
-  async function add(active: WorkspaceActive) {
-    const tab = terminals.value[active.workspaceId] ?? { machine: active.machine, name: active.name, shells: [] };
-    const cwd = await context.request<string>(workspaceAlias, 'cwd', { workspaceId: active.workspaceId });
+  async function addShell(tab: TerminalTab, workspaceId: string, cwd: string) {
     const node = await connection(tab.machine);
     lifetime.signal.throwIfAborted();
-    const number = (numbers.value[active.workspaceId] ?? 0) + 1;
-    numbers.value[active.workspaceId] = number;
+    const number = (numbers.value[workspaceId] ?? 0) + 1;
+    numbers.value[workspaceId] = number;
     numbers.save();
     const title = `t${number}`;
     const session = await startShell(node, tab, title, cwd);
     tab.shells.push({ session, title, cwd });
-    terminals.value[active.workspaceId] = tab;
+    terminals.value[workspaceId] = tab;
     terminals.save();
+  }
+
+  // The tab a workspace keeps, with at least one shell opened where the workspace's own terminal sits.
+  async function ensureShell(workspaceId: string, machine: Machine, name: string, cwd?: string) {
+    const tab = terminals.value[workspaceId] ?? { machine, name, shells: [] };
+    if (!tab.shells.length) {
+      const directory = cwd ?? await context.request<string>(workspaceAlias, 'cwd', { workspaceId });
+      await addShell(tab, workspaceId, directory);
+    }
+    return tab;
+  }
+
+  // A shell opened where the workspace's own terminal sits, added to the tab that workspace keeps.
+  async function add(active: WorkspaceActive) {
+    const tab = terminals.value[active.workspaceId] ?? { machine: active.machine, name: active.name, shells: [] };
+    const cwd = await context.request<string>(workspaceAlias, 'cwd', { workspaceId: active.workspaceId });
+    await addShell(tab, active.workspaceId, cwd);
   }
 
   handlers.push(context.ui.handle('open', (active: WorkspaceActive) => inWorkspace(active.workspaceId, async () => {
@@ -194,9 +208,30 @@ export async function activate(context: MainContext) {
       return;
     }
     await context.window.publish('onclick', {
-      type: stat.isDirectory ? 'directory' : 'file', machine, path, ...coordinates,
+      type: 'file', machine, path, ...coordinates,
     } satisfies FileClick);
   }));
+  handlers.push(context.ui.handle('exec', (click: ExecCommand) => inWorkspace(click.workspaceId, async () => {
+    const cwd = click.cwd || await context.request<string>(workspaceAlias, 'cwd', { workspaceId: click.workspaceId });
+    const tab = await ensureShell(click.workspaceId, click.machine, click.name ?? (basename(cwd) || click.machine.name), cwd);
+    const requestedIndex = click.sessionId ? tab.shells.findIndex((shell) => shell.session === click.sessionId) : -1;
+    const node = await connection(tab.machine);
+    const shown = await view(click.workspaceId);
+    const target = shown.sessions.find((item) => item.sessionId === click.sessionId)
+      ?? (requestedIndex >= 0 ? shown.sessions[requestedIndex] : undefined)
+      ?? shown.sessions[0];
+    if (!target) throw new Error('终端未就绪');
+    // A link fills the prompt for the user to inspect; control characters must not turn it into submitted input.
+    const command = click.command.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trimEnd();
+    if (!command) throw new Error('命令为空');
+    const pty = await node.pty.attach(target.sessionId);
+    try {
+      await pty.write(command);
+    } finally {
+      await pty.detach();
+    }
+    return { view: shown, sessionId: target.sessionId };
+  })));
   handlers.push(context.ui.handle('rename', ({ workspaceId, sessionId, title }: { workspaceId: string; sessionId: string; title: string }) => inWorkspace(workspaceId, () => {
     const shell = tabOf(workspaceId).shells.find((item) => item.session === sessionId);
     if (!shell) throw new Error('这个终端已经找不到了');
