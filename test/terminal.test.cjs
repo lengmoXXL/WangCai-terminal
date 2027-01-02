@@ -369,6 +369,17 @@ test('scrolling refreshes the OSC 8 link under a stationary pointer', { timeout:
   await page.locator(`${frontPane} .xterm-cursor-pointer`).waitFor();
   const viewport = page.locator(`${frontPane} .xterm-viewport`);
   const scrollTop = () => viewport.evaluate((element) => element.scrollTop);
+  // The node stream can report the output before the page finishes drawing it; let the viewport settle before scrolling.
+  let lastTop = -1;
+  let lastHeight = -1;
+  let stable = 0;
+  await until(async () => {
+    const { top, height } = await viewport.evaluate((element) => ({ top: element.scrollTop, height: element.scrollHeight }));
+    stable = top === lastTop && height === lastHeight && top > 0 ? stable + 1 : 0;
+    lastTop = top;
+    lastHeight = height;
+    return stable >= 3;
+  }, { interval: 100 });
   const bottom = await scrollTop();
   await page.mouse.wheel(0, -screen.height * 3);
   await until(async () => (await scrollTop()) < bottom - screen.height);

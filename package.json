@@ -17,7 +17,7 @@
   },
   "devDependencies": {
     "@lengmoxxl/sdk": "^0.1.57",
-    "@lengmoxxl/wangcai-testkit": "^0.1.7",
+    "@lengmoxxl/wangcai-testkit": "^0.1.15",
     "@types/node": "^24.19.1",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

@@ -1,28 +1,15 @@
 // What a case does to the window's own chrome, and the selectors for this plugin's panes: shared by every case here so
 // opening a workspace or a view has one implementation.
-const { writeFileSync } = require('node:fs');
-const { join } = require('node:path');
-const testkit = require('@lengmoxxl/wangcai-testkit');
+const { withHome: sharedHome, withWindow: sharedWindow } = require('./shared-app.cjs');
 
 /** The plugins these cases drive. */
 const lists = { workspaces: [{ id: 'terminal-agent', config: { gpuAcceleration: false } }], tabs: ['files', 'terminal'] };
 
-const withHome = (prefix, body) => testkit.withHome(prefix, lists, (app) => {
-  // The testkit installs Core. Mark it current so firstWindow() never returns the temporary upgrade window.
-  const { version } = require(join(testkit.wangcaiApp(), 'desktop/package.json'));
-  writeFileSync(join(app.home, '.local/share/wangcai/app-version'), version);
-  return body(app);
-});
+const ACTIVE_TERMINAL = '.terminal-pane.active';
+const terminalShows = (page, text) => page.locator(ACTIVE_TERMINAL).locator('.xterm-screen').filter({ hasText: text }).waitFor();
 
-const withWindow = (prefix, body) => withHome(prefix, async ({ home, open }) => {
-  const { page } = await open();
-  const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
-  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-  return body({ home, page, errors });
-});
-
-const { ACTIVE_TERMINAL, terminalShows } = testkit;
+const withHome = (prefix, body) => sharedHome(prefix, lists, body);
+const withWindow = (prefix, body) => sharedWindow(prefix, lists, body);
 
 const createWorkspace = async (page) => {
   // The current Core opens the menu on empty space below the workspace rows.
